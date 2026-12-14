@@ -105,7 +105,7 @@ class El {
   get innerHTML() { return this._html; }
   addEventListener(t, fn) { (this._listeners[t] = this._listeners[t] || []).push(fn); }
   removeEventListener(t, fn) { this._listeners[t] = (this._listeners[t] || []).filter(listener => listener !== fn); }
-  dispatch(t, ev) { (this._listeners[t] || []).forEach(fn => fn(ev || {})); }
+  dispatch(t, ev) { (this._listeners[t] || []).forEach(fn => fn.call(this, ev || {})); }
   click() { this.dispatch('click', { stopPropagation() {}, preventDefault() {}, target: this }); }
   focus() { DOC._focused = this; }
   _all() { let out = []; for (const c of this.children) { out.push(c); out = out.concat(c._all()); } return out; }
@@ -186,26 +186,29 @@ global.Beautify = n => String(n);
 global.romanize = n => 'R' + n;
 global.PlaySound = () => {};
 
-// Timers must fire in delay order, not insertion order. The mod schedules
-// competing callbacks at 0, 50 and 100 ms against the same prompt DOM, and a
-// FIFO queue hid a real focus conflict: a later-scheduled 100 ms heading focus
-// actually runs after a 0 ms focus restore, not before it. Ties keep insertion
-// order, which is what the browser does.
+// Nested delays start at the callback's virtual time, not at time zero.
 const timers = [];
-let timerSeq = 0;
+let timerSeq = 0, clock = 0;
 global.setTimeout = (fn, delay) => {
-  timers.push({ fn, delay: delay || 0, seq: timerSeq++ });
+  timers.push({ fn, due: clock + (delay || 0), seq: ++timerSeq });
   return timerSeq;
 };
-global.clearTimeout = () => {};
-function runTimers(max = 50) {
+global.clearTimeout = id => {
+  const index = timers.findIndex(t => t.seq === id);
+  if (index >= 0) timers.splice(index, 1);
+};
+function runTimers(ms = Infinity) {
+  const until = clock + ms;
   let n = 0;
-  while (timers.length && n++ < max) {
-    // Re-sort each pass: a callback may schedule another timer.
-    timers.sort((a, b) => (a.delay - b.delay) || (a.seq - b.seq));
+  while (timers.length) {
+    timers.sort((a, b) => (a.due - b.due) || (a.seq - b.seq));
+    if (timers[0].due > until) break;
+    if (++n > 50) throw new Error('timer drain did not settle');
     const t = timers.shift();
-    try { t.fn(); } catch (e) { console.log('  (timer threw: ' + e.message + ')'); }
+    clock = t.due;
+    t.fn();
   }
+  if (Number.isFinite(until)) clock = until;
 }
 
 let MOD = null;
@@ -231,17 +234,160 @@ global.Game = {
 };
 
 // ---------- Load the mod ----------
-try { new Function(fs.readFileSync(MAIN, 'utf8'))(); }
+let source;
+try { source = fs.readFileSync(MAIN, 'utf8'); new Function(source)(); }
 catch (e) { console.log('LOAD FAILED: ' + e.message); process.exit(1); }
 if (!MOD) { console.log('LOAD FAILED: registerMod never called'); process.exit(1); }
 console.log('Loaded ' + MAIN);
 console.log('Mod object: ' + Object.keys(MOD).length + ' members.\n');
 
-// Capture announcements instead of touching live regions.
+// Exercise the real drain before installing the submission recorder below.
+section('Live region: priority, pacing and modal ownership', function () {
+  need(['createLiveRegion', '_processQueue', 'announce', 'announceUrgent', 'gardenAnnounce']);
+  const mod = Object.create(MOD);
+  mod.createLiveRegion();
+  const region = l('srAnnouncer');
+  const writes = [];
+  Object.defineProperty(region, 'textContent', {
+    get() { return this._text; },
+    set(text) { this._text = text; if (text) writes.push(text); }
+  });
+  try {
+    mod.announce('Pending background');
+    runTimers(25);
+    Game.promptOn = 1;
+    mod.announce('Prompt choice', true);
+    runTimers();
+    eq('a prompt opening before the write drops only background text', writes.join('|'), 'Prompt choice');
+    writes.length = 0;
+    mod.gardenAnnounce('A plant matured');
+    mod.announceUrgent('Shimmer!');
+    runTimers();
+    eq('Garden chatter respects a prompt while urgent alerts pass', writes.join('|'), 'Shimmer!');
+    Game.promptOn = 0; writes.length = 0;
+
+    mod.announce('Short'); runTimers(50);
+    eq('the first message reaches the fake live region', region.textContent, 'Short');
+    runTimers(1000);
+    mod.announceUrgent('Priority');
+    mod.announce('Next');
+    runTimers(50);
+    eq('an urgent event interrupts an active read', region.textContent, 'Priority');
+    runTimers(500);
+    eq('an interrupted timer cannot cut the urgent read short', region.textContent, 'Priority');
+    runTimers();
+    eq('one drain delivers the waiting message once', writes.join('|'), 'Short|Priority|Next');
+
+    writes.length = 0;
+    mod.announce('Waiting');
+    mod.announceUrgent('First alert.');
+    mod.announceUrgent('Second alert.');
+    runTimers(50);
+    eq('one live write retains both alerts from the same tick', writes.join('|'), 'First alert. Second alert.');
+    mod.gardenAnnounce('Garden update');
+    runTimers(50);
+    eq('a Garden update cannot overwrite the active alert', region.textContent, 'First alert. Second alert.');
+    runTimers();
+    eq('unwritten background messages keep their order after the alerts', writes.join('|'),
+      'First alert. Second alert.|Waiting|Garden update');
+    writes.length = 0;
+    mod.announce('Old background');
+    mod.announce('Game saved.', true);
+    mod.showUpgradeSelectionDialog(0);
+    l('a11yUpgradeDialog').querySelectorAll('button').at(-1).click();
+    runTimers();
+    eq('a quick open and cancel drops stale chatter and instructions, not save feedback',
+      writes.join('|'), 'Game saved.');
+    eq('no timer left after the last read', timers.length, 0);
+  } finally {
+    Game.promptOn = 0; timers.length = 0; region.remove();
+    l('a11yUpgradeDialog')?.remove(); DOC._focused = null;
+  }
+});
+
+function installGamePromptWrapper(mod) {
+  // Only slice the local mod already evaluated above, never page or player input.
+  // Match the Frozen Cookies fixture boundaries without starting the game.
+  const start = source.indexOf('// Wrap Game.ShowMenu to announce menu open/close');
+  const end = source.indexOf('// Notification system:', start);
+  if (start < 0 || end < 0) throw new Error('Missing prompt wrapper boundaries');
+  new Function('MOD', source.slice(start, end))(mod);
+}
+
+section('Game.Prompt wrapper: only the current open prompt may set default focus', function () {
+  const oldShow = Game.ShowMenu, oldPrompt = Game.Prompt;
+  const mod = Object.create(MOD);
+  const prompt = new El('div'), content = new El('div'), outside = new El('button');
+  prompt.id = 'prompt'; content.id = 'promptContent';
+  prompt.appendChild(content); DOC.body.appendChild(prompt); DOC.body.appendChild(outside);
+  let heading, field, option, clicks = 0;
+  try {
+    Game.Prompt = function (title) {
+      this.promptOn = 1;
+      content.textContent = '';
+      heading = new El('h3'); heading.textContent = title; content.appendChild(heading);
+      field = new El('input'); content.appendChild(field);
+      option = new El('a'); option.className = 'option'; content.appendChild(option);
+      option.addEventListener('click', () => clicks++);
+      return title;
+    };
+    installGamePromptWrapper(mod);
+    // The browser fixture installs the wrapper with a recorder and no live region.
+    let error = '';
+    try { Game.Prompt('Recorder'); } catch (e) { error = e.message; }
+    eq('installing just the wrappers does not require the live queue', error, '');
+    mod._announceQueue = []; Game.promptOn = 0; runTimers();
+    outside.focus();
+    eq('prompt wrapper returns the original result', Game.Prompt('First'), 'First');
+    runTimers(60); Game.Prompt('Second'); runTimers(40);
+    ok('the first deadline cannot focus a replacement prompt', DOC.activeElement === outside);
+    runTimers(60);
+    ok('the replacement prompt receives its own default focus', DOC.activeElement === heading);
+    Game.Prompt('Edit'); field.focus(); runTimers();
+    ok('delayed default focus respects an active input', DOC.activeElement === field);
+    eq('respecting input focus still labels the prompt options', option.getAttribute('role'), 'button');
+    for (const repeat of [false, true]) option.dispatch('keydown', { key: 'Enter', repeat, preventDefault() {} });
+    eq('holding Enter cannot repeatedly confirm an option', clicks, 1);
+    Game.Prompt('Closed'); Game.promptOn = 0; outside.focus(); runTimers();
+    ok('a dismissed prompt cannot reclaim focus', DOC.activeElement === outside);
+  } finally {
+    Game.ShowMenu = oldShow; Game.Prompt = oldPrompt; Game.promptOn = 0;
+    prompt.remove(); outside.remove(); DOC._focused = null; timers.length = 0;
+  }
+});
+
+// Capture submissions in the remaining sections (also supports older main.js).
 const spoken = [];
 MOD._processQueue = function () {};
-MOD._announceQueue = { push: t => spoken.push(t), unshift: t => spoken.unshift(t), length: 0 };
+const messageText = t => typeof t === 'string' ? t : t.text;
+MOD._announceQueue = [];
+MOD._announceQueue.push = t => spoken.push(messageText(t));
+MOD._announceQueue.unshift = t => spoken.unshift(messageText(t));
 function clearSpoken() { spoken.length = 0; }
+
+section('Achievements: starting with zero is a valid baseline', function () {
+  need(['updateAchievementTracker']);
+  const oldList = Game.AchievementsById, oldCount = Game.AchievementsOwned;
+  const mod = Object.create(MOD);
+  mod.lastAchievementCount = 0;
+  try {
+    const first = { name: 'First', dname: 'First cookie', won: false, desc: 'Bake one.' };
+    Game.AchievementsById = [first]; Game.AchievementsOwned = 0;
+    mod.updateAchievementTracker(); mod.updateAchievementTracker();
+    eq('an empty achievement list stays silent', spoken.length, 0);
+    first.won = true; Game.AchievementsOwned = 1;
+    mod.updateAchievementTracker(); mod.updateAchievementTracker();
+    eq('the first earned achievement is announced exactly once', spoken.join('|'), 'Achievement: First cookie. Bake one.');
+    clearSpoken();
+    const loaded = Object.create(MOD);
+    loaded.lastAchievementCount = 0;
+    Game.AchievementsById = [{ ...first, announced: false }];
+    loaded.updateAchievementTracker();
+    eq('already earned achievements are silent on load', spoken.length, 0);
+  } finally {
+    Game.AchievementsById = oldList; Game.AchievementsOwned = oldCount; clearSpoken();
+  }
+});
 
 // =====================================================================
 section("1. getMilkInfo: flavour follows the Milk selector", function () {
@@ -729,84 +875,175 @@ section("5. Dragon aura prompt safety net", function () {
 
   // =====================================================================
 });
-section("6. Permanent slot picker: focus + count", function () {
-  need(['labelPermanentUpgradePrompt']);
-  function buildPermaPrompt(n) {
-    DOC.body.children = []; DOC._focused = null;
-    const wrap = new El('div'); DOC.body.appendChild(wrap);
-    const pc = new El('div'); pc.id = 'promptContentPickPermaUpgrade'; wrap.appendChild(pc);
-    Game.UpgradesById = {};
-    for (let i = 1; i <= n; i++) {
-      Game.UpgradesById[i] = { id: i, name: 'Upgrade ' + i, desc: 'Does <b>thing</b> ' + i + '.' };
-      const c = new El('button');
-      c.className = 'crate upgrade enabled';
-      c.setAttribute('data-id', String(i));
-      const lab = new El('label'); lab.className = 'srOnly'; c.appendChild(lab);
-      pc.appendChild(c);
-    }
-    const opt = new El('a'); opt.className = 'option'; opt.textContent = 'Confirm'; wrap.appendChild(opt);
-    return { pc, wrap, opt };
+function makePickerRoot() {
+  DOC.body.children = []; DOC._focused = null;
+  return DOC.body.appendChild(new El('div'));
+}
+
+function buildPermaPrompt(n, wrap = makePickerRoot(), selected = -1) {
+  const pc = new El('div'); pc.id = 'promptContentPickPermaUpgrade'; wrap.appendChild(pc);
+  const heading = pc.appendChild(new El('h3'));
+  heading.textContent = 'Pick an upgrade to make permanent';
+  const preview = pc.appendChild(new El('div')); preview.id = 'upgradeToSlotWrap';
+  preview.style.display = selected === -1 ? 'none' : 'block';
+  const list = pc.appendChild(new El('div')); list.className = 'block crateBox';
+  Game.UpgradesById = {};
+  Game.SelectingPermanentUpgrade = selected;
+  function makeCrate(i, id) {
+    Game.UpgradesById[i] = { id: i, name: 'Upgrade ' + i, desc: 'Does <b>thing</b> ' + i + '.' };
+    const c = new El('button');
+    c.id = id; c.className = 'crate upgrade enabled';
+    c.setAttribute('data-id', String(i));
+    const lab = new El('label'); lab.className = 'srOnly'; c.appendChild(lab);
+    return c;
   }
-  let PP = buildPermaPrompt(4);
-  clearSpoken();
-  MOD.labelPermanentUpgradePrompt();
-  eq('announces how many upgrades are on offer', spoken[0], '4 upgrades available to slot');
-  const permaCrates = matchAll(PP.pc, 'button.crate[data-id]');
-  ok('focus lands on the first crate', DOC._focused === permaCrates[0]);
-  eq('crate carries name + description', permaCrates[0].getAttribute('aria-label'), 'Upgrade 1. Does thing 1.');
-  eq('srOnly label is filled too', permaCrates[0].children[0].textContent, 'Upgrade 1. Does thing 1.');
-  eq('option link becomes a button', PP.opt.getAttribute('role'), 'button');
+  // The host keeps a real button in the preview even when its wrapper is hidden.
+  const previewCrate = preview.appendChild(makeCrate(selected === -1 ? 0 : selected, 'upgradeToSlot'));
+  previewCrate.focus = function () {
+    if (preview.style.display !== 'none') El.prototype.focus.call(this);
+  };
+  const choices = [];
+  for (let i = 1; i <= n; i++) choices.push(list.appendChild(makeCrate(i, 'upgradeForPermanent' + i)));
+  const opt = new El('a'); opt.className = 'option'; opt.textContent = 'Confirm'; wrap.appendChild(opt);
+  const cancel = new El('a'); cancel.className = 'option'; cancel.textContent = 'Cancel'; wrap.appendChild(cancel);
+  return { pc, wrap, opt, cancel, heading, preview, previewCrate, choices };
+}
 
-  DOC._focused = permaCrates[2];
-  clearSpoken();
-  MOD.labelPermanentUpgradePrompt();
-  ok('re-labelling does not yank focus back to the top', DOC._focused === permaCrates[2]);
-  eq('re-labelling stays silent', spoken.length, 0);
+section("6. Permanent slot picker: focus + count", function () {
+  need(['labelPermanentUpgradePrompt', 'focusPromptDefault']);
+  const mod = Object.create(MOD);
+  const oldUpgrades = Game.UpgradesById, oldSelection = Game.SelectingPermanentUpgrade;
+  function open(count, selected = -1) {
+    mod.promptFocusClaimed = false;
+    clearSpoken();
+    return buildPermaPrompt(count, makePickerRoot(), selected);
+  }
+  try {
+    let PP = open(4);
+    mod.labelPermanentUpgradePrompt();
+    eq('announces how many upgrades are on offer', spoken[0], '4 upgrades available to slot');
+    const permaCrates = PP.choices;
+    ok('focus lands on the first crate', DOC.activeElement === permaCrates[0] && mod.promptFocusClaimed);
+    eq('crate carries name + description', permaCrates[0].getAttribute('aria-label'), 'Upgrade 1. Does thing 1.');
+    eq('srOnly label is filled too', permaCrates[0].children[0].textContent, 'Upgrade 1. Does thing 1.');
+    eq('option link becomes a button', PP.opt.getAttribute('role'), 'button');
+    eq('hidden preview is not labelled as a choice', PP.previewCrate.getAttribute('aria-label'), null);
 
-  PP = buildPermaPrompt(1);
-  clearSpoken();
-  MOD.labelPermanentUpgradePrompt();
-  eq('singular wording for a single upgrade', spoken[0], '1 upgrade available to slot');
+    permaCrates[2].focus();
+    clearSpoken();
+    mod.labelPermanentUpgradePrompt();
+    ok('re-labelling does not yank focus back to the top', DOC.activeElement === permaCrates[2]);
+    eq('re-labelling stays silent', spoken.length, 0);
 
-  PP = buildPermaPrompt(0);
-  clearSpoken();
-  MOD.labelPermanentUpgradePrompt();
-  eq('an empty list is still announced', spoken[0], '0 upgrades available to slot');
-  ok('an empty list focuses nothing', DOC._focused === null);
+    PP = open(1, 99);
+    mod.labelPermanentUpgradePrompt();
+    eq('singular wording for a single upgrade', spoken[0], '1 upgrade available to slot');
+    ok('occupied preview does not take initial focus', DOC.activeElement === PP.choices[0]);
+    eq('occupied preview retains its separate selected label', PP.previewCrate.getAttribute('aria-label'),
+      'Selected upgrade: Upgrade 99. Does thing 99.');
+
+    PP = open(0, 99);
+    mod.labelPermanentUpgradePrompt();
+    eq('an empty list is still announced', spoken[0], '0 upgrades available to slot');
+    ok('an empty list focuses nothing', DOC.activeElement === null && !mod.promptFocusClaimed);
+    ok('an empty list leaves the heading focus fallback available',
+      mod.focusPromptDefault(PP.pc, [PP.opt, PP.cancel]) && DOC.activeElement === PP.heading);
+
+    PP = open(1);
+    PP.choices[0].focus = () => {}; // A browser focus request can silently fail.
+    mod.labelPermanentUpgradePrompt();
+    ok('a refused focus request does not claim prompt focus', !mod.promptFocusClaimed);
+    ok('a refused focus request leaves the heading fallback available',
+      mod.focusPromptDefault(PP.pc, [PP.opt, PP.cancel]) && DOC.activeElement === PP.heading);
+  } finally {
+    Game.UpgradesById = oldUpgrades; Game.SelectingPermanentUpgrade = oldSelection;
+  }
 
   // =====================================================================
 });
+section('Custom permanent slot dialog: refresh, exit and reopen', function () {
+  need(['enhancePermanentUpgradeSlots', 'showUpgradeSelectionDialog']);
+  const slots = Game.permanentUpgrades, upgrades = Game.UpgradesById;
+  const slot = new El('div'); slot.id = 'permanentUpgradeSlot0';
+  function key(el, key, extra = {}) {
+    const event = { key, target: DOC.activeElement, ...extra,
+      preventDefault() { this.defaultPrevented = true; }, stopPropagation() { this.stopped = true; } };
+    el.dispatch('keydown', event);
+    return event;
+  }
+  function open() {
+    clearSpoken(); slot.focus(); key(slot, 'Enter');
+    return l('a11yUpgradeDialog');
+  }
+  try {
+    DOC.body.children = []; DOC.body.appendChild(slot);
+    Game.permanentUpgrades = [-1, -1, -1, -1, -1];
+    Game.UpgradesById = [0, 1].map(id => ({ id, bought: 1, name: 'Item ' + id, dname: 'Choice ' + id }));
+    MOD.enhancePermanentUpgradeSlots(); MOD.enhancePermanentUpgradeSlots();
+    let dialog = open();
+    const [clear, first, second, cancel] = dialog.querySelectorAll('button');
+    ok('slot dialog starts on the first upgrade button', DOC.activeElement === first);
+    eq('upgrade keeps native button semantics', first.getAttribute('role'), null);
+    key(first, 'ArrowDown');
+    ok('Down moves to the next upgrade without changing the slot', DOC.activeElement === second && Game.permanentUpgrades[0] === -1);
+    cancel.focus(); key(dialog, 'Tab');
+    ok('Tab at Cancel wraps inside the dialog', DOC.activeElement === clear);
+    clear.focus(); key(dialog, 'Tab', { shiftKey: true });
+    ok('Shift Tab at Clear returns to Cancel', DOC.activeElement === cancel);
+    second.focus(); second.click();
+    eq('selection sets the intended slot', Game.permanentUpgrades[0], 1);
+    ok('selection returns focus to the updated slot', DOC.activeElement === slot && slot.getAttribute('aria-label').includes('Choice 1'));
+    dialog = open();
+    eq('reopening after selection announces one dialog', spoken.length, 1);
+    const staleClear = dialog.querySelector('button');
+    const escape = key(dialog, 'Escape');
+    ok('Escape is consumed before reaching background close handlers', escape.defaultPrevented && escape.stopped);
+    ok('Escape dismisses only this dialog and restores the opener', !l('a11yUpgradeDialog') && DOC.activeElement === slot);
+    staleClear.click();
+    eq('a dismissed dialog cannot clear the slot', Game.permanentUpgrades[0], 1);
+    dialog = open(); dialog.querySelectorAll('button').at(-1).click();
+    ok('Cancel returns to the opener without a change', DOC.activeElement === slot && Game.permanentUpgrades[0] === 1);
+    dialog = open(); dialog.querySelector('button').click();
+    ok('Clear returns to the labelled empty slot', DOC.activeElement === slot && Game.permanentUpgrades[0] === -1 && slot.getAttribute('aria-label').includes('Empty'));
+    Game.permanentUpgrades[0] = 0; MOD.enhancePermanentUpgradeSlots();
+    ok('a later refresh reads current slot contents without rebinding', slot.getAttribute('aria-label').includes('Choice 0'));
+    dialog = open();
+    eq('reopening after clear still announces one dialog', spoken.length, 1);
+    eq('one click listener survives repeated refreshes', slot._listeners.click.length, 1);
+    eq('one key listener survives repeated refreshes', slot._listeners.keydown.length, 1);
+  } finally {
+    Game.permanentUpgrades = slots; Game.UpgradesById = upgrades;
+    DOC.body.children = []; DOC._focused = null; clearSpoken();
+  }
+});
+
+const pickerTestModes = {
+  0: { name: 'None', dname: 'Keine', desc: 'No special modifier.' },
+  1: { name: 'Born again', dname: 'Neugeboren', desc: 'Everything is <b>reset</b>.' }
+};
+
+function buildChallengePrompt(wrap = makePickerRoot()) {
+  const byId = {};
+  const pc = new El('div'); pc.id = 'promptContentPickChallengeMode'; wrap.appendChild(pc);
+  const h = new El('h3'); h.textContent = 'Select a challenge mode'; pc.appendChild(h);
+  for (const i in Game.ascensionModes) {
+    const c = new El('div'); c.className = 'crate enabled';
+    c.id = 'challengeModeSelector' + i;
+    pc.appendChild(c); byId[c.id] = c;
+  }
+  const opt = new El('a'); opt.className = 'option'; opt.textContent = 'Confirm'; wrap.appendChild(opt);
+  return { pc, wrap, opt, byId };
+}
+
 section("7. Challenge mode prompt: rebuild survival", function () {
   need(['labelChallengeModePrompt']);
   // Game.PickAscensionMode re-enters ITSELF on every crate click
   // (src/main.js:4036) and Game.Prompt rewrites promptL.innerHTML wholesale
   // (src/main.js:6334), so each pick hands back brand new, unlabelled crates.
-  Game.ascensionModes = {
-    0: { name: 'None', dname: 'Keine', desc: 'No special modifier.' },
-    1: { name: 'Born again', dname: 'Neugeboren', desc: 'Everything is <b>reset</b>.' }
-  };
+  Game.ascensionModes = pickerTestModes;
   Game.nextAscensionMode = 0;
-  const byId = {};
-  function buildChallengePrompt() {
-    DOC.body.children = []; DOC._focused = null;
-    for (const k in byId) delete byId[k];
-    const wrap = new El('div'); DOC.body.appendChild(wrap);
-    const pc = new El('div'); pc.id = 'promptContentPickChallengeMode'; wrap.appendChild(pc);
-    const h = new El('h3'); h.textContent = 'Select a challenge mode'; pc.appendChild(h);
-    for (const i in Game.ascensionModes) {
-      const c = new El('div'); c.className = 'crate enabled';
-      c.id = 'challengeModeSelector' + i;
-      pc.appendChild(c); byId[c.id] = c;
-    }
-    const opt = new El('a'); opt.className = 'option'; opt.textContent = 'Confirm'; wrap.appendChild(opt);
-    return { pc, wrap, opt };
-  }
-  // The labeller reads crates through l('challengeModeSelector'+i), so the id
-  // lookup must see the freshly built nodes.
-  const realL = global.l;
-  global.l = id => byId[id] || realL(id);
 
-  let CP = buildChallengePrompt();
+  let CP = buildChallengePrompt(), byId = CP.byId;
   clearSpoken();
   MOD.promptFocusClaimed = false;
   MOD.labelChallengeModePrompt('open');
@@ -842,7 +1079,7 @@ section("7. Challenge mode prompt: rebuild survival", function () {
   // The rebuild: the player picked mode 1, so the game rebuilt the prompt and
   // destroyed the crate they activated. Focus must land on its replacement and
   // the new pick must be spoken, or the keypress produces no speech at all.
-  CP = buildChallengePrompt();
+  CP = buildChallengePrompt(); byId = CP.byId;
   Game.nextAscensionMode = 1;
   clearSpoken();
   MOD.promptFocusClaimed = false;
@@ -863,7 +1100,8 @@ section("7. Challenge mode prompt: rebuild survival", function () {
   // A mode with no dname must still read, and an absent crate must not throw.
   Game.ascensionModes = { 0: { name: 'None' }, 7: { name: 'Ghost' } };
   Game.nextAscensionMode = 0;
-  CP = buildChallengePrompt();
+  CP = buildChallengePrompt(); byId = CP.byId;
+  byId.challengeModeSelector7.remove();
   delete byId.challengeModeSelector7;          // crate missing from the DOM
   clearSpoken();
   let cmThrew = false;
@@ -879,8 +1117,145 @@ section("7. Challenge mode prompt: rebuild survival", function () {
   try { MOD.labelChallengeModePrompt('refresh'); } catch (e) { gone = true; }
   ok('a closed prompt is a silent no-op', !gone && spoken.length === 0);
 
-  global.l = realL;
   // =====================================================================
+});
+section('Native picker wrappers: only the current open picker owns delayed work', function () {
+  const gameKeys = ['Prompt', 'ShowMenu', 'PickAscensionMode', 'AssignPermanentSlot',
+    'PutUpgradeInPermanentSlot', 'UpdateAscensionModePrompt', 'SelectDragonAura',
+    'promptOn', 'ascensionModes', 'nextAscensionMode', 'UpgradesById', 'SelectingPermanentUpgrade'];
+  const oldGame = Object.fromEntries(gameKeys.map(key => [key, Game[key]]));
+  const oldChildren = DOC.body.children, oldFocus = DOC._focused, oldL = global.l;
+  const oldTimers = timers.splice(0), oldClock = clock, oldSeq = timerSeq, oldSpoken = spoken.slice();
+  const mod = Object.create(MOD);
+  const receiver = {}, extra = {};
+  let challenge, permanent, selected, call;
+  try {
+    const prompt = makePickerRoot(); prompt.id = 'prompt';
+    const content = new El('div'); content.id = 'promptContent'; prompt.appendChild(content);
+    const outside = DOC.body.appendChild(new El('button'));
+    global.l = id => DOC.getElementById(id);
+    Game.promptOn = 0;
+    Game.ascensionModes = pickerTestModes;
+    Game.ShowMenu = Game.UpdateAscensionModePrompt = Game.SelectDragonAura = function () {};
+    Game.Prompt = function (render) {
+      Game.promptOn = 1; prompt.style.display = ''; DOC._focused = null;
+      for (const child of [...content.children]) child.remove();
+      return render(content);
+    };
+    Game.PickAscensionMode = function (mode) {
+      call = [this, ...arguments]; Game.nextAscensionMode = mode;
+      return Game.Prompt(wrap => (challenge = buildChallengePrompt(wrap)));
+    };
+    Game.AssignPermanentSlot = function () {
+      call = [this, ...arguments];
+      return Game.Prompt(wrap => (permanent = buildPermaPrompt(2, wrap)));
+    };
+    Game.PutUpgradeInPermanentSlot = function (upgrade, slot) {
+      call = [this, ...arguments]; Game.SelectingPermanentUpgrade = upgrade;
+      for (const child of [...permanent.preview.children]) child.remove();
+      selected = permanent.preview.appendChild(new El('button'));
+      selected.className = 'crate'; selected.setAttribute('data-id', upgrade);
+      return slot;
+    };
+    mod.wrapPermanentSlotFunctions();
+    installGamePromptWrapper(mod);
+
+    const mode = id => challenge.byId['challengeModeSelector' + id];
+    const firstUpgrade = () => permanent.choices[0];
+    function dismiss() {
+      Game.promptOn = 0; prompt.style.display = 'none'; outside.focus();
+    }
+    function checkSilentOldDeadline(name, target) {
+      ok(name + ' preserves outside focus', DOC.activeElement === outside);
+      eq(name + ' stays silent', spoken.join('|'), '');
+      eq(name + ' leaves labels alone', target.getAttribute('aria-label'), null);
+    }
+
+    clearSpoken();
+    const opened = Game.PickAscensionMode.call(receiver, 0, extra);
+    ok('challenge wrapper preserves receiver, arguments and result',
+      call[0] === receiver && call[1] === 0 && call[2] === extra && opened === challenge);
+    runTimers(50);
+    eq('current challenge opening labels the new crates', mode(1).getAttribute('role'), 'button');
+    runTimers(50);
+    ok('challenge opening leaves focus to the generic heading', DOC.activeElement === challenge.pc.querySelector('h3'));
+    Game.PickAscensionMode(1); runTimers(50);
+    eq('current challenge refresh submits the localized choice once', spoken.join('|'),
+      'Selected: Neugeboren. Choose Confirm to apply.');
+    runTimers(50);
+    ok('the generic deadline leaves focus on the refreshed choice', DOC.activeElement === mode(1));
+
+    clearSpoken();
+    Game.PickAscensionMode(1); runTimers(20); Game.PickAscensionMode(0); outside.focus();
+    runTimers(30);
+    checkSilentOldDeadline('superseded challenge refresh', mode(0));
+    runTimers(20);
+    eq('latest challenge deadline submits only the current choice', spoken.join('|'),
+      'Selected: Keine. Choose Confirm to apply.');
+    ok('latest challenge deadline focuses the new selected crate', DOC.activeElement === mode(0));
+    runTimers(50); clearSpoken();
+
+    Game.PickAscensionMode(1); dismiss(); runTimers(100);
+    checkSilentOldDeadline('dismissed challenge refresh with retained markup', mode(1));
+
+    // Deliberately reuse the same picker node in a new generic prompt build.
+    // Element identity alone cannot tell these builds apart.
+    Game.PickAscensionMode(0); Game.PickAscensionMode(1); runTimers(20);
+    Game.Prompt(wrap => wrap.appendChild(challenge.pc)); outside.focus(); runTimers(30);
+    checkSilentOldDeadline('challenge refresh across a reused picker node', mode(1));
+    dismiss(); runTimers(); clearSpoken();
+
+    Game.PickAscensionMode(0); Game.PickAscensionMode(1); challenge.pc.remove(); outside.focus();
+    runTimers(50);
+    checkSilentOldDeadline('removed challenge picker', mode(1));
+    dismiss(); runTimers(); clearSpoken();
+
+    const originalSlot = Game.AssignPermanentSlot.call(receiver, 0, extra);
+    ok('permanent picker wrapper preserves receiver, arguments and result',
+      call[0] === receiver && call[1] === 0 && call[2] === extra && originalSlot === permanent);
+    runTimers(20); Game.AssignPermanentSlot(1); outside.focus(); runTimers(30);
+    checkSilentOldDeadline('superseded permanent picker opening', firstUpgrade());
+    runTimers(20);
+    eq('current permanent picker supplies the upgrade label', firstUpgrade().getAttribute('aria-label'),
+      'Upgrade 1. Does thing 1.');
+    eq('current permanent picker submits the count once', spoken.join('|'), '2 upgrades available to slot');
+    runTimers(50);
+    ok('current permanent picker focuses its first crate', DOC.activeElement === firstUpgrade());
+    ok('permanent choice keeps native button keyboard activation',
+      firstUpgrade().tagName === 'BUTTON' && !(firstUpgrade()._listeners.keydown || []).length);
+
+    clearSpoken();
+    const originalPut = Game.PutUpgradeInPermanentSlot.call(receiver, 1, 1, extra);
+    ok('permanent selection wrapper preserves receiver, arguments and result',
+      call[0] === receiver && call[1] === 1 && call[2] === 1 && call[3] === extra && originalPut === 1);
+    eq('permanent selection still submits immediate feedback', spoken.join('|'), 'Selected: Upgrade 1');
+    runTimers(20); Game.PutUpgradeInPermanentSlot(2, 1); runTimers(30);
+    eq('an older selection does not label the replacement preview early', selected.getAttribute('aria-label'), null);
+    runTimers(20);
+    eq('the current selection labels its own preview', selected.getAttribute('aria-label'),
+      'Selected upgrade: Upgrade 2. Does thing 2.');
+    ok('selection relabelling keeps focus on the existing control', DOC.activeElement === firstUpgrade());
+
+    Game.PutUpgradeInPermanentSlot(1, 1); dismiss(); clearSpoken(); runTimers(50);
+    checkSilentOldDeadline('dismissed permanent selection with retained markup', selected);
+    Game.AssignPermanentSlot(2); dismiss(); runTimers(100);
+    checkSilentOldDeadline('dismissed permanent picker opening with retained markup', firstUpgrade());
+
+    Game.AssignPermanentSlot(2); runTimers(100);
+    const slotsBeforeCancel = Game.permanentUpgrades.join(',');
+    let cancels = 0;
+    permanent.cancel.addEventListener('click', () => { cancels++; dismiss(); });
+    const cancelKey = { key: 'Enter', preventDefault() { this.defaultPrevented = true; } };
+    permanent.cancel.dispatch('keydown', cancelKey);
+    ok('Cancel reaches the host close action once without changing slots',
+      cancels === 1 && cancelKey.defaultPrevented && !Game.promptOn &&
+      Game.permanentUpgrades.join(',') === slotsBeforeCancel);
+  } finally {
+    Object.assign(Game, oldGame); global.l = oldL;
+    DOC.body.children = oldChildren; DOC._focused = oldFocus;
+    timers.splice(0, timers.length, ...oldTimers); clock = oldClock; timerSeq = oldSeq;
+    spoken.splice(0, spoken.length, ...oldSpoken);
+  }
 });
 section("8. Source invariants: no duplicate game-function wrappers", function () {
   // Structural check on the source text, because the harness never calls init()
@@ -1225,11 +1600,355 @@ section("12. Season descriptions remain readable without repeating button essent
     'Native fallback description. Toggle: Turn ON to gain +50% CpS while Golden Cookies stop spawning.');
   DOC.body.children = []; DOC._focused = null;
 });
+section('Garden controls: one action per press and navigation from the actual cell', function () {
+  need(['updateGardenPanelStatus', 'handleTileActivation', 'toggleGardenInfoPanel']);
+  const oldFarm = Game.Objects.Farm, oldMods = Game.mods;
+  const oldMenu = Game.onMenu, oldPrompt = Game.promptOn;
+  const oldAura = Game.auraMult, oldSay = Game.sayTime, oldFps = Game.fps;
+  const farm = { level: 1, onMinigame: true };
+  const wheat = { name: 'Wheat', mature: 40, ageTick: 1, ageTickR: 0 };
+  const g = farm.minigame = {
+    parent: farm, plotLimits: [[2, 2, 4, 4]], stepT: 60, seedSelected: 0,
+    plot: Array.from({ length: 6 }, () => Array.from({ length: 6 }, () => [0, 0])),
+    plantsById: [wheat], tools: { info: { id: 0 }, freeze: { id: 2 } }
+  };
+  const calls = [];
+  g.canPlant = () => true;
+  g.useTool = (seed, x, y) => { calls.push('plant'); g.plot[y][x] = [seed + 1, 0]; return true; };
+  g.harvest = (x, y) => { calls.push('remove'); g.plot[y][x] = [0, 0]; };
+  const mod = Object.create(MOD);
+  mod.gardenPlotSnapshot = {};
+  const add = id => { const el = new El('div'); el.id = id; DOC.body.appendChild(el); return el; };
+  function key(node, key, target = node, extra = {}) {
+    node.dispatch('keydown', { key, target, preventDefault() {}, stopPropagation() {}, ...extra });
+  }
+  try {
+    DOC.body.children = []; DOC._focused = null;
+    Game.onMenu = ''; Game.promptOn = 0;
+    Game.Objects.Farm = farm; Game.mods = { 'screen reader accessibility': mod };
+    Game.auraMult = () => 0; Game.sayTime = () => 'one minute'; Game.fps = 30;
+    add('gardenField');
+    const info = add('gardenTool-0'), freeze = add('gardenTool-2');
+    let freezes = 0;
+    freeze.addEventListener('click', () => freezes++);
+    mod.updateGardenPanelStatus(); mod.updateGardenPanelStatus();
+    const first = l('a11yGridBtn-2-2'), right = l('a11yGridBtn-3-2');
+    const grid = first.parentNode.parentNode;
+    first.focus(); key(grid, 'ArrowRight', first);
+    ok('arrow moves to the adjacent Garden cell', DOC.activeElement === right);
+    // Model leaving the grid and tabbing back to its sole tab stop.
+    info.focus(); first.focus(); key(grid, 'ArrowDown', first);
+    eq('re-entry starts from the focused cell, not the last arrow destination', DOC.activeElement.id, 'a11yGridBtn-2-3');
+    right.focus(); key(grid, 'Home', right);
+    ok('Home uses the row of a directly focused cell', DOC.activeElement === first);
+    key(grid, 'End', first, { ctrlKey: true });
+    eq('Control End reaches the final unlocked cell', DOC.activeElement.id, 'a11yGridBtn-3-3');
+    eq('navigating Garden cells never acts on plants', calls.length, 0);
+    first.focus(); key(first, 'Enter'); key(first, 'Enter', first, { repeat: true });
+    eq('holding Enter after planting cannot remove the new plant', calls.join(','), 'plant');
+    calls.length = 0;
+    g.plot[2][2] = [1, 20]; mod.updateGardenPanelStatus();
+    eq('the accessible grid reports progress towards maturity', first.getAttribute('aria-label'),
+      'Wheat, sprout, 50% grown. Matures in about one minute. Row 3, column 3');
+    g.plot[2][2] = [1, 60]; mod.updateGardenPanelStatus();
+    eq('mature progress stops at 100% and the decay estimate remains', first.getAttribute('aria-label'),
+      'Wheat, mature, 100% grown. Decays in about one minute. Row 3, column 3');
+    key(first, ' '); key(first, ' ', first, { repeat: true });
+    eq('a fresh Space harvests once without replanting on repeat', calls.join(','), 'remove');
+    calls.length = 0;
+    Game.promptOn = 1; key(first, 'Enter'); Game.promptOn = 0;
+    Game.onMenu = 'stats'; key(first, ' '); Game.onMenu = '';
+    farm.onMinigame = false; first.click(); farm.onMinigame = true;
+    eq('a modal, menu or closed Garden blocks background grid actions', calls.length, 0);
+    runTimers();
+    key(freeze, 'Enter'); key(freeze, 'Enter', freeze, { repeat: true });
+    eq('a held Garden tool key sends one native click', freezes, 1);
+    for (const route of ['named', 'numeric']) {
+      const button = route === 'named' ? info : add('gardenTool-0');
+      if (route === 'numeric') g.tools = {};
+      mod.updateGardenPanelStatus(); mod.updateGardenPanelStatus();
+      let error = '';
+      try { key(button, 'Enter'); } catch (e) { error = e.message; }
+      eq(route + ' Info key has no obsolete handler', error, '');
+      const panel = l('a11yGardenInfoPanel');
+      eq(route + ' Info opens exactly once', button.getAttribute('aria-expanded'), 'true');
+      if (panel) {
+        eq(route + ' Info focuses current effects', DOC.activeElement.textContent, 'Current Garden Effects');
+        key(panel, 'Escape');
+        ok(route + ' Escape collapses and returns focus', panel.style.display === 'none' && DOC.activeElement === button);
+        key(button, ' ');
+        eq(route + ' Space reopens the same panel', panel.style.display, 'block');
+        button.click();
+        eq(route + ' click still collapses the panel', button.getAttribute('aria-expanded'), 'false');
+        panel.remove();
+      }
+      button.remove();
+    }
+  } finally {
+    Game.Objects.Farm = oldFarm; Game.mods = oldMods;
+    Game.onMenu = oldMenu; Game.promptOn = oldPrompt;
+    Game.auraMult = oldAura; Game.sayTime = oldSay; Game.fps = oldFps;
+    DOC.body.children = []; DOC._focused = null; timers.length = 0; clearSpoken();
+  }
+});
+
+section('Garden harvest feedback: only report confirmed plot changes', function () {
+  need(['updateGardenPanelStatus', 'trackGardenPlotChanges', 'handleTileActivation']);
+  const keys = ['mods', 'onMenu', 'promptOn', 'auraMult', 'sayTime', 'fps'];
+  const oldGame = Object.fromEntries(keys.map(key => [key, Game[key]]));
+  const oldFarm = Game.Objects.Farm, oldChildren = DOC.body.children, oldFocus = DOC._focused;
+  const oldTimers = timers.splice(0), oldClock = clock, oldSeq = timerSeq, oldSpoken = spoken.slice();
+  const farm = { level: 1, onMinigame: true };
+  const wheat = { name: 'Wheat', mature: 40, ageTick: 1, ageTickR: 0 };
+  const clover = { ...wheat, name: 'Clover' };
+  const harvests = [], bulkCalls = [], receipt = {}, extra = {};
+  let clearFirst = false, bulkError = null;
+  const g = farm.minigame = {
+    parent: farm, plotLimits: [[2, 2, 4, 4]], stepT: 60, seedSelected: -1, harvests: 0,
+    plot: Array.from({ length: 6 }, () => Array.from({ length: 6 }, () => [0, 0])),
+    plantsById: [wheat, clover], tools: { harvestAll: { id: 1 } },
+    isTileUnlocked: (x, y) => x >= 2 && x < 4 && y >= 2 && y < 4,
+    canPlant: () => true,
+    useTool(seed, x, y) { g.plot[y][x] = [seed + 1, 0]; g.seedSelected = -1; return true; },
+    harvest(x, y) {
+      harvests.push(x + ',' + y);
+      if (!clearFirst || x !== 2 || y !== 2) return true; // Return value is not a receipt.
+      g.plot[y][x][0] = 0; g.plot[y][x][1] = 0;
+    },
+    harvestAll() {
+      bulkCalls.push([this, ...arguments]);
+      if (bulkError) throw bulkError;
+      if (clearFirst) g.plot[2][2] = [0, 0];
+      return receipt;
+    }
+  };
+  const mod = Object.create(MOD);
+  function preparePlot(first = [0, 0], right = [0, 0], below = [0, 0]) {
+    g.plot[2][2] = first; g.plot[2][3] = right; g.plot[3][2] = below;
+    g.seedSelected = -1; clearFirst = false;
+    mod.gardenPlotSnapshot = {}; mod.gardenSnapshotInitialized = false;
+    mod.trackGardenPlotChanges();
+    harvests.length = 0; bulkCalls.length = 0; clearSpoken();
+  }
+  function checkNoFalseDecay(name) {
+    clearSpoken(); mod.trackGardenPlotChanges();
+    eq(name + ' does not report manual removal as decay', spoken.join('|'), '');
+  }
+  try {
+    DOC.body.children = []; DOC._focused = null;
+    Game.Objects.Farm = farm; Game.mods = { 'screen reader accessibility': mod };
+    Game.onMenu = ''; Game.promptOn = 0;
+    Game.auraMult = () => 0; Game.sayTime = () => 'one minute'; Game.fps = 30;
+    const field = DOC.body.appendChild(new El('div')); field.id = 'gardenField';
+    const all = DOC.body.appendChild(new El('div')); all.id = 'gardenTool-1';
+    all.addEventListener('click', () => g.harvestAll());
+    mod.updateGardenPanelStatus();
+    const first = l('a11yGridBtn-2-2'), mature = l('a11yHarvestMatureBtn');
+
+    preparePlot([1, 60]);
+    first.click();
+    eq('a truthy single harvest that leaves the plant reports refusal', spoken.join('|'),
+      'Could not harvest Wheat from row 3, column 3');
+    eq('a refused single harvest dispatches once at the intended coordinates', harvests.join('|'), '2,2');
+    eq('a refused single harvest leaves the plant on the plot', g.plot[2][2][0], 1);
+    clearSpoken(); harvests.length = 0; clearFirst = true;
+    first.click();
+    eq('an emptied mature tile reports harvest even without a native result', spoken.join('|'),
+      'Harvested Wheat from row 3, column 3');
+    eq('a successful single harvest dispatches once', harvests.join('|'), '2,2');
+    checkNoFalseDecay('the single harvest');
+
+    preparePlot([2, 10]); clearFirst = true; first.click();
+    eq('an emptied immature tile is reported as a removal, not a mature harvest', spoken.join('|'),
+      'Removed Clover from row 3, column 3');
+
+    preparePlot([1, 60], [2, 60], [2, 10]); clearFirst = true;
+    mature.click();
+    eq('mature-only calls each mature coordinate once and skips the growing neighbor', harvests.join('|'), '2,2|3,2');
+    eq('mature-only reports only the removed plant in a mixed result', spoken.join('|'), 'Harvested 1 mature plant: Wheat');
+    eq('the mature refusal and the growing neighbor remain untouched', JSON.stringify([g.plot[2][3], g.plot[3][2]]), '[[2,60],[2,10]]');
+    checkNoFalseDecay('the mature-only harvest');
+    clearSpoken();
+    g.plot[2][3] = [0, 0]; mod.trackGardenPlotChanges();
+    eq('a later unharvested neighbor can still be reported as natural decay', spoken.join('|'),
+      'Clover at row 3, column 4 has decayed');
+    preparePlot([1, 60]); mature.click();
+    eq('mature-only does not claim success when all plants remain', spoken.join('|'), 'No mature plants harvested');
+    preparePlot([1, 10]); mature.click();
+    eq('mature-only still explains when no mature plants are available', spoken.join('|'), 'No mature plants to harvest');
+    eq('mature-only calls no native harvest for only growing plants', harvests.length, 0);
+
+    preparePlot([1, 60], [1, 65], [2, 10]); clearFirst = true;
+    const originalResult = g.harvestAll(wheat, true, true, extra);
+    ok('bulk harvest preserves the native result', originalResult === receipt);
+    ok('bulk harvest makes one call with the original receiver and every argument',
+      bulkCalls.length === 1 && bulkCalls[0][0] === g && bulkCalls[0][1] === wheat &&
+      bulkCalls[0][2] === true && bulkCalls[0][3] === true && bulkCalls[0][4] === extra);
+    eq('bulk harvest reports only the emptied tile with its original stage', spoken.join('|'), 'Harvested 1 plant: Wheat (mature)');
+    checkNoFalseDecay('the bulk harvest');
+
+    preparePlot([1, 60]); all.click();
+    eq('the native Harvest All button calls its action once', bulkCalls.length, 1);
+    eq('an unchanged bulk harvest reports no success', spoken.join('|'), 'No plants harvested');
+    preparePlot(); all.click();
+    eq('an empty garden still reports that there is nothing to harvest', spoken.join('|'), 'No plants to harvest');
+
+    preparePlot([1, 60]);
+    const foreign = {};
+    g.harvestAll.call(foreign, extra);
+    ok('a borrowed bulk harvest keeps its original receiver', bulkCalls.length === 1 && bulkCalls[0][0] === foreign);
+    bulkError = new Error('inert Garden worker refused with an exception');
+    let caught;
+    bulkCalls.length = 0; clearSpoken();
+    try { g.harvestAll(); } catch (e) { caught = e; }
+    ok('bulk harvest propagates the original exception without retrying', caught === bulkError && bulkCalls.length === 1);
+    eq('a throwing bulk worker submits no success feedback', spoken.join('|'), '');
+    runTimers();
+
+    preparePlot(); g.seedSelected = 0; mod.handleTileActivation(2, 2);
+    runTimers(100); g.seedSelected = 1; runTimers(700);
+    eq('an old seed reminder stays silent after selecting another seed', spoken.join('|'), '');
+
+    preparePlot(); g.seedSelected = 0; mod.handleTileActivation(2, 2); runTimers(300);
+    g.seedSelected = 1; mod.handleTileActivation(3, 2); runTimers(500);
+    eq('a newer deselection retires the older seed reminder', spoken.join('|'), '');
+    runTimers(300);
+    eq('the current deselection still submits its own reminder once', spoken.join('|'),
+      'Clover seed deselected. Hold Shift while planting to keep seed selected');
+
+    preparePlot(); g.seedSelected = 0; mod.handleTileActivation(2, 2);
+    farm.onMinigame = false; runTimers(800);
+    eq('a closed Garden no longer submits the old seed reminder', spoken.join('|'), '');
+  } finally {
+    Object.assign(Game, oldGame); Game.Objects.Farm = oldFarm;
+    DOC.body.children = oldChildren; DOC._focused = oldFocus;
+    timers.splice(0, timers.length, ...oldTimers); clock = oldClock; timerSeq = oldSeq;
+    spoken.splice(0, spoken.length, ...oldSpoken);
+  }
+});
+
+section('Garden reset and rebuild: one wrapper per native builder', function () {
+  need(['enhanceGardenMinigame', 'trackGardenPlotChanges']);
+  // Evaluate only exact spans of the trusted local CC_MAIN already loaded above.
+  function span(from, to) {
+    const start = source.indexOf(from), end = source.indexOf(to, start + from.length);
+    if (start < 0 || end < 0) throw new Error('Missing Garden lifecycle boundary: ' + from);
+    return source.slice(start, end);
+  }
+  const discover = new Function('MOD', span('// Detect minigame loads and enhance immediately on first availability',
+    '// Run building minigame labels every 30 ticks'));
+  const refresh = new Function('MOD', span('// Update Garden panel when Farm minigame is visible',
+    '// Enhance jukebox and other toggleBox content'));
+  const oldObjects = Game.Objects, oldRegisterHook = Game.registerHook, oldMenu = Game.onMenu, oldPrompt = Game.promptOn;
+  const oldTimers = timers.splice(0), oldClock = clock, oldSeq = timerSeq, oldSpoken = spoken.slice();
+  const farm = { onMinigame: true }, hooks = [], rebuilt = [], labelled = [];
+  const mod = Object.create(MOD);
+  const builders = ['buildPanel', 'buildPlot'];
+  function setNativeBuilder(g, name) {
+    const receipt = g.receipts[name] = {};
+    g[name] = function (...args) { rebuilt.push({ g, name, receiver: this, args }); return receipt; };
+  }
+  function makeGarden(id, plantName, row) {
+    const g = {
+      id, receipts: {}, harvests: 0, seedSelected: -1,
+      plot: Array.from({ length: 6 }, () => Array.from({ length: 6 }, () => [0, 0])),
+      plantsById: [{ name: plantName, mature: 40 }], canPlant: () => true,
+      isTileUnlocked: (x, y) => x >= 2 && x < 4 && y >= 2 && y < 4,
+      useTool(seed, x, y) { g.plot[y][x] = [seed + 1, 0]; g.seedSelected = -1; return true; }
+    };
+    g.plot[row][2] = [1, 60];
+    for (const name of builders) setNativeBuilder(g, name);
+    return g;
+  }
+  function checkBuilders(phase, g) {
+    for (const name of builders) {
+      rebuilt.length = 0; labelled.length = 0;
+      const marker = {};
+      const result = g[name](marker, 7);
+      ok(phase + ': ' + name + ' calls the original once and preserves its contract',
+        rebuilt.length === 1 && rebuilt[0].g === g && rebuilt[0].name === name && rebuilt[0].receiver === g &&
+        rebuilt[0].args[0] === marker && rebuilt[0].args[1] === 7 && result === g.receipts[name]);
+      runTimers(0);
+      eq(phase + ': ' + name + ' relabels its own Garden exactly once', labelled.join('|'), g.id);
+    }
+  }
+  try {
+    Game.Objects = { Farm: farm }; Game.onMenu = ''; Game.promptOn = 0;
+    Game.registerHook = (type, callback) => hooks.push({ type, callback });
+    mod.labelOriginalGardenElements = g => labelled.push(g.id);
+    // Keep unrelated reset/UI work inert; the Garden discovery, reset hook,
+    // build wrappers and plot tracker are the production code under test.
+    for (const method of ['enhanceMinigameHeader', 'updateGardenPanelStatus', 'clearGreenhouseAccessibility',
+      'clearFrozenCookiesAccessibility', 'clearFrozenCookiesShortcutShield', 'enhanceMainUI', 'enhanceUpgradeShop',
+      'createWrinklerOverlays', 'enhanceSugarLump', 'enhanceDragonUI', 'enhanceSantaUI', 'enhanceQoLSelectors',
+      'createActiveBuffsPanel', 'createShimmerPanel', 'createMainInterfaceEnhancements', 'createGameStatsPanel',
+      'filterUnownedBuildings']) mod[method] = function () {};
+    new Function('MOD', span('// Sugar lump state tracked every frame for click comparison',
+      'MOD.stockMarketWrapped = false;'))(mod);
+    new Function('MOD', span("Game.registerHook('reset', function(hard)", "Game.Notify('Accessibility Enhanced'"))(mod);
+    if (hooks.length !== 1 || hooks[0].type !== 'reset') throw new Error('Expected the one mod reset hook');
+
+    const first = farm.minigame = makeGarden('first', 'Wheat', 2);
+    discover(mod);
+    const panel = first.buildPanel, plot = first.buildPlot;
+    discover(mod);
+    ok('repeat discovery keeps both Garden builder identities', first.buildPanel === panel && first.buildPlot === plot);
+    clearSpoken(); refresh(mod);
+    eq('the original Garden starts with a silent, populated snapshot', spoken.join('|'), '');
+    eq('the initial Garden snapshot contains its existing plant', mod.gardenPlotSnapshot['2,2'].name, 'Wheat');
+    checkBuilders('original owner', first);
+
+    // Keep both callbacks pending across reset, with the exact same Garden object.
+    first.buildPanel(); first.buildPlot();
+    first.seedSelected = 0; mod.handleTileActivation(3, 3);
+    hooks[0].callback(false);
+    discover(mod);
+    ok('resetting a reused Garden does not stack new builder wrappers', first.buildPanel === panel && first.buildPlot === plot);
+    clearSpoken(); refresh(mod);
+    eq('the first populated plot after reset stays silent', spoken.join('|'), '');
+    eq('the reset snapshot still contains the existing plant', mod.gardenPlotSnapshot['2,2'].name, 'Wheat');
+    labelled.length = 0; runTimers(0);
+    eq('pre-reset callbacks do not touch the reused Garden', labelled.join('|'), '');
+    checkBuilders('reused owner after reset', first);
+    clearSpoken(); runTimers(800);
+    eq('reset retires the prior planting reminder even with the same Garden object', spoken.join('|'), '');
+
+    first.plot[2][3] = [1, 10]; clearSpoken(); refresh(mod);
+    eq('the next real plot change can still be announced', spoken.join('|'), 'Wheat appeared at row 3, column 4');
+
+    first.buildPanel(); first.buildPlot();
+    const second = farm.minigame = makeGarden('second', 'Clover', 3);
+    labelled.length = 0; runTimers(0);
+    eq('replacing the Garden retires pending callbacks before the next discovery pass', labelled.join('|'), '');
+    discover(mod); clearSpoken(); refresh(mod);
+    eq('the replacement Garden also starts with a silent snapshot', spoken.join('|'), '');
+    eq('the replacement snapshot contains its own plant', mod.gardenPlotSnapshot['2,3'].name, 'Clover');
+    checkBuilders('replacement owner without a reset hook', second);
+
+    // Replace just one builder without changing the Garden or its plot baseline.
+    second.buildPlot(); const unchangedPanel = second.buildPanel;
+    setNativeBuilder(second, 'buildPlot'); discover(mod);
+    labelled.length = 0; runTimers(0);
+    eq('a retired builder callback stays quiet on the same Garden', labelled.join('|'), '');
+    ok('replacing one builder leaves its sibling wrapper alone', second.buildPanel === unchangedPanel);
+    checkBuilders('same owner with a replaced builder', second);
+    second.plot[3][3] = [1, 10]; clearSpoken(); refresh(mod);
+    eq('replacing only a builder does not silently reset the plot baseline', spoken.join('|'),
+      'Clover appeared at row 4, column 4');
+  } finally {
+    Game.Objects = oldObjects; Game.registerHook = oldRegisterHook;
+    Game.onMenu = oldMenu; Game.promptOn = oldPrompt;
+    timers.splice(0, timers.length, ...oldTimers); clock = oldClock; timerSeq = oldSeq;
+    spoken.splice(0, spoken.length, ...oldSpoken);
+  }
+});
+
 if (process.env.CC_WEB !== '1') {
 section("13. Automatic Greenhouse adapter, independent and presentation only", function () {
   need(['updateGreenhouseAccessibility', 'clearGreenhouseAccessibility', 'initGreenhouseAccessibility']);
   DOC.body.children = []; DOC._focused = null; clearSpoken();
   const oldMods = Game.mods, oldFarm = Game.Objects.Farm;
+  const oldFailure = MOD._greenhouseFailure;
   const settings = { mode: 'tend', tab: 'settings', bankNew: true, target: '' };
   const greenhouse = { init: 0, version: '1.5', getSettings: () => settings,
     getHelp: key => key === 'settings' ? 'Native settings help.' : '' };
@@ -1331,8 +2050,39 @@ section("13. Automatic Greenhouse adapter, independent and presentation only", f
     MOD.clearGreenhouseAccessibility();
     delete Game.mods['grandpas greenhouse']; MOD.updateGreenhouseAccessibility();
     eq('absent mod leaves no adapter state', MOD._greenhouseAccessibility, null);
+
+    // 1.6.1 keeps the panel contract and adds a native Soil settings group.
+    const soil = new El('div'); soil.className = 'ggSubHead'; soil.textContent = 'Soil';
+    const soilItem = new El('div'); soilItem.className = 'ggSetItem';
+    const autoSoil = new El('input'); autoSoil.id = 'ggSet-autoSoil'; autoSoil.type = 'checkbox';
+    const soilHelp = new El('div'); soilHelp.className = 'ggSetHelp'; soilHelp.textContent = 'Native soil help.';
+    const pane = replacement.querySelector('#ggTabSettings');
+    pane.appendChild(soil); pane.appendChild(soilItem);
+    soilItem.appendChild(autoSoil); soilItem.appendChild(soilHelp);
+    Game.mods['grandpas greenhouse'] = { ...greenhouse, version: '1.6.1' };
+    const beforeUpdate = JSON.stringify(settings);
+    clearSpoken(); MOD.updateGreenhouseAccessibility(); MOD.updateGreenhouseAccessibility();
+    eq('Greenhouse 1.6.1 adapts the native mode button', l('ggMode-tend').getAttribute('role'), 'button');
+    eq('Greenhouse 1.6.1 exposes the Soil group heading', soil.getAttribute('aria-level'), '5');
+    ok('Greenhouse 1.6.1 associates the native auto-soil help', l(autoSoil.getAttribute('aria-describedby')) === soilHelp);
+    eq('Greenhouse 1.6.1 keeps the auto-soil checkbox native', autoSoil.getAttribute('role'), null);
+    eq('Greenhouse 1.6.1 refresh leaves settings unchanged', JSON.stringify(settings), beforeUpdate);
+    eq('Greenhouse 1.6.1 refresh stays silent', spoken.length, 0);
+
+    Game.mods['grandpas greenhouse'] = { ...greenhouse, version: '9.9' };
+    clearSpoken(); MOD.updateGreenhouseAccessibility(); MOD.updateGreenhouseAccessibility();
+    eq('unknown Greenhouse version removes adapter state', MOD._greenhouseAccessibility, null);
+    eq('unknown Greenhouse version leaves the native button alone', l('ggMode-tend').getAttribute('role'), null);
+    eq('unknown Greenhouse version warns once', spoken.length, 1);
+
+    Game.mods['grandpas greenhouse'] = { ...greenhouse, version: '1.6.1' };
+    replacement.querySelector('#ggTab-settings').remove();
+    clearSpoken(); MOD.updateGreenhouseAccessibility();
+    eq('known Greenhouse version with an incompatible panel stays untouched', l('ggMode-tend').getAttribute('role'), null);
+    eq('known Greenhouse version with an incompatible panel warns', spoken.length, 1);
   } finally {
     MOD.clearGreenhouseAccessibility(); delete App.mods['grandpas greenhouse'];
+    MOD._greenhouseFailure = oldFailure;
     Game.mods = oldMods; Game.Objects.Farm = oldFarm;
     Game.onMenu = ''; Game.promptOn = 0; DOC.body.children = []; DOC._focused = null;
   }

@@ -70,8 +70,8 @@ try {
   for (const input of ['', '{broken', '{"greenhouseAccessibilityEnabled":false,"frozenCookiesAccessibilityEnabled":false}']) mod.load(input);
   check('web mod saves no optional state after legacy loads', mod.save() === '');
   check('production startup has only base draw/reset hooks, no optional logic discovery', JSON.stringify(hooks.map(item => item.type).sort()) === JSON.stringify(['draw', 'reset']));
-  check('startup announces exactly version 15.0 without absent-mod offers', JSON.stringify(spoken) === JSON.stringify([{ text: 'Screen Reader Accessibility mod version 15.0 loaded.', force: undefined }]));
-  check('startup notification reports version 15.0', notices.length === 1 && notices[0][1] === 'Version 15.0');
+  check('startup announces exactly version 15.0.1 without absent-mod offers', JSON.stringify(spoken) === JSON.stringify([{ text: 'Screen Reader Accessibility mod version 15.0.1 loaded.', force: undefined }]));
+  check('startup notification reports version 15.0.1', notices.length === 1 && notices[0][1] === 'Version 15.0.1');
   check('production startup never discovers supplied optional globals', lookups.length === 0, [...lookups]);
   // Deliver each already-scheduled base callback once; do not invent a real game
   // loop. UI dependencies above are deliberately inert, and no save API exists.

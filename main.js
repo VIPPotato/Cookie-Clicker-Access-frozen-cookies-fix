@@ -18,6 +18,7 @@ Game.registerMod("screen reader accessibility", {
 		this.lastVeilState = null;
 		this.lastBuffs = {};
 		this.lastAchievementCount = 0;
+		this.achievementTrackerInitialized = false;
 		this.wrinklerOverlays = [];
 		this.lastLumpRipe = false;
 		this.lastSeason = Game.season || '';
@@ -37,9 +38,6 @@ Game.registerMod("screen reader accessibility", {
 		// Debounce for announceUrgent to prevent duplicate readings
 		this._lastUrgentText = '';
 		this._lastUrgentTime = 0;
-		// Pending timeout IDs for live region updates (prevent stacking)
-		this._announceTimeout = null;
-		this._announceUrgentTimeout = null;
 		// Override Game.DrawBuildings to inject accessibility labels
 		MOD.overrideDrawBuildings();
 		// Wrap Game.AssignPermanentSlot to label upgrade picker prompt
@@ -251,10 +249,14 @@ Game.registerMod("screen reader accessibility", {
 			// A new prompt build invalidates any earlier focus claim. Reset
 			// synchronously, before the game rebuilds the DOM, so a specialized
 			// labeller running after origPrompt can claim this build.
+			var build = {};
+			MOD._promptBuild = build;
 			MOD.promptFocusClaimed = false;
-			origPrompt.apply(this, arguments);
+			var result = origPrompt.apply(this, arguments);
+			if (Game.promptOn) MOD.discardBackgroundAnnouncements();
 			// Enhance the prompt for screen readers after the DOM is built
 			setTimeout(function() {
+				if (build !== MOD._promptBuild || !Game.promptOn) return;
 				var promptWrap = l('prompt');
 				var promptContent = l('promptContent');
 				if (promptWrap) {
@@ -274,7 +276,10 @@ Game.registerMod("screen reader accessibility", {
 					if (!optionLinks[i].dataset.a11yEnhanced) {
 						optionLinks[i].dataset.a11yEnhanced = 'true';
 						optionLinks[i].addEventListener('keydown', function(e) {
-							if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); this.click(); }
+							if (e.key === 'Enter' || e.key === ' ') {
+								e.preventDefault();
+								if (!e.repeat) this.click();
+							}
 						});
 					}
 				}
@@ -289,9 +294,12 @@ Game.registerMod("screen reader accessibility", {
 					var giftError = l('giftError');
 					if (giftError) giftError.setAttribute('aria-live', 'polite');
 				}
-				// Focus the heading if present, otherwise first option.
+				// Keep any field or option already focused by the game or the player.
+				var active = document.activeElement;
+				if (promptWrap && active && active !== promptWrap && promptWrap.contains(active)) return;
 				MOD.focusPromptDefault(promptContent, optionLinks);
 			}, 100);
+			return result;
 		};
 		// Notification system: categorize into startup / user-initiated / non-user-initiated
 		// Startup: persistent visual, no live region
@@ -623,15 +631,10 @@ Game.registerMod("screen reader accessibility", {
 		MOD.selectedAuraForSlot = -1;
 		MOD.initRetriesComplete = false;
 		MOD.minigameInitDone = {};
-		MOD.gardenBuildPanelWrapped = false;
-		MOD.gardenBuildPlotWrapped = false;
-		MOD.gardenPlotSnapshot = {};
+		MOD.resetGardenTracking();
 		MOD.gardenGridPanelOpen = false;
 		MOD.gardenGridButtons = {};
 
-		MOD.gardenPrevUnlockedTiles = 0;
-		MOD.gardenPrevHarvests = -1;
-		MOD.gardenSnapshotInitialized = false;
 		MOD.stockMarketWrapped = false;
 		MOD.highestOwnedBuildingId = -1;
 		// @steam-only begin
@@ -686,12 +689,7 @@ Game.registerMod("screen reader accessibility", {
 			MOD.clearFrozenCookiesShortcutShield();
 			// @steam-only end
 			MOD.minigameInitDone = {};
-			MOD.gardenBuildPanelWrapped = false;
-			MOD.gardenBuildPlotWrapped = false;
-			MOD.gardenPlotSnapshot = {};
-	
-			MOD.gardenPrevUnlockedTiles = 0;
-			MOD.gardenPrevHarvests = -1;
+			MOD.resetGardenTracking();
 			MOD.stockMarketWrapped = false;
 			MOD.initRetriesComplete = false;
 	
@@ -712,8 +710,8 @@ Game.registerMod("screen reader accessibility", {
 				MOD.filterUnownedBuildings();
 			}, 100);
 		});
-		Game.Notify('Accessibility Enhanced', 'Version 15.0', [10, 0], 6);
-		this.announce('Screen Reader Accessibility mod version 15.0 loaded.');
+		Game.Notify('Accessibility Enhanced', 'Version 15.0.1', [10, 0], 6);
+		this.announce('Screen Reader Accessibility mod version 15.0.1 loaded.');
 	},
 	overrideDrawBuildings: function() {
 		var MOD = this;
@@ -834,6 +832,7 @@ Game.registerMod("screen reader accessibility", {
 		}
 	},
 	createLiveRegion: function() {
+		if (!this._announceQueue) this._announceQueue = [];
 		if (l('srAnnouncer')) return;
 		var a = document.createElement('div');
 		a.id = 'srAnnouncer';
@@ -841,9 +840,6 @@ Game.registerMod("screen reader accessibility", {
 		a.setAttribute('aria-atomic', 'true');
 		a.style.cssText = 'position:absolute;left:-10000px;width:1px;height:1px;overflow:hidden;';
 		document.body.appendChild(a);
-		// Initialize the announcement queue
-		this._announceQueue = [];
-		this._announceProcessing = false;
 	},
 	createAssertiveLiveRegion: function() {
 		// No longer needed — single live region handles both polite and urgent.
@@ -860,22 +856,31 @@ Game.registerMod("screen reader accessibility", {
 	},
 	_processQueue: function() {
 		var MOD = this;
-		if (MOD._announceProcessing) return;
-		if (MOD._announceQueue.length === 0) return;
-		MOD._announceProcessing = true;
-		var msg = MOD._announceQueue.shift();
+		if (MOD._announceTimeout != null || !MOD._announceQueue.length) return;
 		var a = l('srAnnouncer');
-		if (!a) { MOD._announceProcessing = false; return; }
-		// Clear then set after a tick so the screen reader detects the change
+		if (!a) { MOD._announceQueue.length = 0; return; }
+		// Keep the item queued until the write. One timer owns both the clear
+		// delay and the read interval, so an interruption can cancel either.
 		a.textContent = '';
-		setTimeout(function() {
-			a.textContent = msg;
-			var readTime = MOD._estimateReadTime(msg);
-			setTimeout(function() {
-				MOD._announceProcessing = false;
+		MOD._announceTimeout = setTimeout(function() {
+			MOD._announceTimeout = null;
+			if (MOD.modalPanelOpen()) MOD.discardBackgroundAnnouncements();
+			var msg = MOD._announceQueue.shift();
+			// Instructions belong to a particular dialog, unlike action results.
+			while (msg && msg.owner && !msg.owner.isConnected) msg = MOD._announceQueue.shift();
+			if (!msg) return;
+			a.textContent = msg.text;
+			MOD._announceTimeout = setTimeout(function() {
+				MOD._announceTimeout = null;
 				MOD._processQueue();
-			}, readTime);
+			}, MOD._estimateReadTime(msg.text));
 		}, 50);
+	},
+	discardBackgroundAnnouncements: function() {
+		// Drop the backlog on entry even if the dialog closes before the next write.
+		if (this._announceQueue && this._announceQueue.length) {
+			this._announceQueue = this._announceQueue.filter(function(msg) { return msg.force; });
+		}
 	},
 	modalPanelOpen: function() {
 		// True while a genuinely modal surface owns the screen: the game's own
@@ -889,7 +894,7 @@ Game.registerMod("screen reader accessibility", {
 		} catch(e) {}
 		return false;
 	},
-	announce: function(t, force) {
+	announce: function(t, force, owner) {
 		// Polite: add to end of queue.
 		// While a modal is open, drop background chatter rather than queueing it.
 		// The draw loop generates these every few seconds (season changes, buffs
@@ -899,7 +904,7 @@ Game.registerMod("screen reader accessibility", {
 		// for a dialog's own announcements, which must always be heard.
 		// Urgent announcements are never suppressed: see announceUrgent.
 		if (!force && this.modalPanelOpen()) return;
-		this._announceQueue.push(t);
+		this._announceQueue.push({ text: t, force: !!force, owner: owner });
 		this._processQueue();
 	},
 	announceUrgent: function(t) {
@@ -909,12 +914,16 @@ Game.registerMod("screen reader accessibility", {
 		if (t === MOD._lastUrgentText && now - MOD._lastUrgentTime < 500) return;
 		MOD._lastUrgentText = t;
 		MOD._lastUrgentTime = now;
-		// Urgent: jump to front of queue
-		MOD._announceQueue.unshift(t);
-		// If currently processing, interrupt by resetting and processing immediately
-		if (MOD._announceProcessing) {
-			MOD._announceProcessing = false;
+		// Multiple alerts can arrive in one draw. Keep their order in a single
+		// pending write instead of repeatedly clearing the same live region.
+		var pending = MOD._announceQueue[0];
+		if (pending && pending.urgent) {
+			pending.text += ' ' + t;
+			return;
 		}
+		MOD._announceQueue.unshift({ text: t, force: true, urgent: true });
+		clearTimeout(MOD._announceTimeout);
+		MOD._announceTimeout = null;
 		MOD._processQueue();
 	},
 	// Helper functions to prevent unnecessary DOM mutations
@@ -2452,7 +2461,9 @@ Game.registerMod("screen reader accessibility", {
 	},
 	updateAchievementTracker: function() {
 		var MOD = this, cnt = Game.AchievementsOwned || 0;
-		if (MOD.lastAchievementCount === 0) {
+		// Zero is a valid starting count. Only the first scan is a silent baseline.
+		if (!MOD.achievementTrackerInitialized) {
+			MOD.achievementTrackerInitialized = true;
 			// Mark all existing achievements as announced so we only announce new ones
 			for (var i in Game.AchievementsById) {
 				var a = Game.AchievementsById[i];
@@ -2826,40 +2837,46 @@ Game.registerMod("screen reader accessibility", {
 			return false;
 		}
 	},
+	resetGardenTracking: function(garden) {
+		// A reset starts a new tracking lifetime even when the game reuses the Garden.
+		this._gardenSession = garden ? { garden: garden } : null;
+		this.gardenPlotSnapshot = {};
+		this.gardenSnapshotInitialized = false;
+		this.gardenPrevUnlockedTiles = 0;
+		this.gardenPrevHarvests = -1;
+		clearTimeout(this._gardenSeedReminder);
+		this._gardenSeedReminder = null;
+	},
 	enhanceGardenMinigame: function() {
 		var MOD = this;
 		// Don't do anything if garden isn't ready
 		if (!MOD.gardenReady()) return;
-		var g = Game.Objects['Farm'].minigame;
-		// Wrap buildPanel/buildPlot to re-label elements after DOM rebuilds
-		if (!MOD.gardenBuildPanelWrapped) {
-			MOD.gardenBuildPanelWrapped = true;
-			var origBuildPanel = g.buildPanel;
-			g.buildPanel = function() {
-				var result = origBuildPanel.apply(this, arguments);
+		var farm = Game.Objects['Farm'];
+		var g = farm.minigame;
+		if (!MOD._gardenSession || MOD._gardenSession.garden !== g) {
+			MOD.resetGardenTracking(g);
+		}
+		function wrapBuilder(name) {
+			var original = g[name];
+			if (typeof original !== 'function' || original._a11yGardenBuilderFor === g) return;
+			var wrapped = function() {
+				var session = MOD._gardenSession;
+				var result = original.apply(this, arguments);
+				if (!session || session.garden !== g) return result;
 				setTimeout(function() {
-					if (MOD.gardenReady()) {
-						MOD.labelOriginalGardenElements(Game.Objects['Farm'].minigame);
-					}
+					if (MOD._gardenSession !== session || g[name] !== wrapped || !MOD.gardenReady() ||
+						Game.Objects['Farm'].minigame !== g) return;
+					MOD.labelOriginalGardenElements(g);
 				}, 0);
 				return result;
 			};
+			wrapped._a11yGardenBuilderFor = g;
+			g[name] = wrapped;
 		}
-		if (!MOD.gardenBuildPlotWrapped) {
-			MOD.gardenBuildPlotWrapped = true;
-			var origBuildPlot = g.buildPlot;
-			g.buildPlot = function() {
-				var result = origBuildPlot.apply(this, arguments);
-				setTimeout(function() {
-					if (MOD.gardenReady()) {
-						MOD.labelOriginalGardenElements(Game.Objects['Farm'].minigame);
-					}
-				}, 0);
-				return result;
-			};
-		}
+		wrapBuilder('buildPanel');
+		wrapBuilder('buildPlot');
 		// Enhance the minigame header first
-		MOD.enhanceMinigameHeader(Game.Objects['Farm'], 'Garden', g);
+		MOD.enhanceMinigameHeader(farm, 'Garden', g);
 		// Label original garden elements directly
 		MOD.labelOriginalGardenElements(g);
 	},
@@ -2905,14 +2922,14 @@ Game.registerMod("screen reader accessibility", {
 
 		// Store button references for updating labels
 		MOD.gardenGridButtons = {};
-		MOD.gardenGridCurrentX = minX;
-		MOD.gardenGridCurrentY = minY;
 
 		for (var y = minY; y < maxY; y++) {
 			var row = document.createElement('div');
 			for (var x = minX; x < maxX; x++) {
 				var btn = document.createElement('div');
 				btn.id = 'a11yGridBtn-' + x + '-' + y;
+				btn.dataset.plotX = x;
+				btn.dataset.plotY = y;
 				btn.setAttribute('role', 'button');
 				btn.style.cssText = 'display:inline-block;padding:4px 8px;margin:2px;min-width:60px;cursor:pointer;font-size:12px;text-align:left;background:#333;color:#fff;border:1px solid #555;';
 				btn.setAttribute('tabindex', '-1');
@@ -2925,6 +2942,9 @@ Game.registerMod("screen reader accessibility", {
 				// Click/Enter handler — activate the game tile
 				(function(tileX, tileY, el) {
 					el.addEventListener('click', function() {
+						var farm = Game.Objects['Farm'];
+						if (!farm || !farm.onMinigame || Game.onMenu || MOD.modalPanelOpen() ||
+							!el.isConnected || MOD.gardenGridButtons[tileX + ',' + tileY] !== el) return;
 						MOD.handleTileActivation(tileX, tileY);
 						setTimeout(function() {
 							if (MOD.gardenReady()) {
@@ -2941,7 +2961,8 @@ Game.registerMod("screen reader accessibility", {
 					el.addEventListener('keydown', function(e) {
 						if (e.key === 'Enter' || e.key === ' ') {
 							e.preventDefault();
-							el.click();
+							// A second activation could uproot the seed just planted.
+							if (!e.repeat) el.click();
 						}
 					});
 				})(x, y, btn);
@@ -2960,8 +2981,10 @@ Game.registerMod("screen reader accessibility", {
 		grid.addEventListener('keydown', function(e) {
 			var bounds = MOD.gardenGridBounds;
 			if (!bounds) return;
-			var cx = MOD.gardenGridCurrentX;
-			var cy = MOD.gardenGridCurrentY;
+			// Tab re-enters at the top left; direct focus can land on any cell.
+			var cx = Number(e.target.dataset.plotX);
+			var cy = Number(e.target.dataset.plotY);
+			if (MOD.gardenGridButtons[cx + ',' + cy] !== e.target) return;
 			var nx = cx, ny = cy;
 			var handled = false;
 
@@ -2989,8 +3012,6 @@ Game.registerMod("screen reader accessibility", {
 			// Focus target cell (tabindex stays on top-left so Tab always enters there)
 			var newBtn = l('a11yGridBtn-' + nx + '-' + ny);
 			if (newBtn) newBtn.focus();
-			MOD.gardenGridCurrentX = nx;
-			MOD.gardenGridCurrentY = ny;
 		});
 
 		// Insert panel after the plot heading
@@ -3020,7 +3041,8 @@ Game.registerMod("screen reader accessibility", {
 				else if (age >= mature * 0.666) stage = 'bloom';
 				else if (age >= mature * 0.333) stage = 'sprout';
 				else stage = 'bud';
-				lbl = pl.name + ', ' + stage;
+				var growth = Math.min(100, Math.floor(age / mature * 100));
+				lbl = pl.name + ', ' + stage + ', ' + growth + '% grown';
 				// Time estimate
 				var dragonBoost = 1 / (1 + 0.05 * Game.auraMult('Supreme Intellect'));
 				var avgTick = pl.ageTick + pl.ageTickR / 2;
@@ -3183,6 +3205,7 @@ Game.registerMod("screen reader accessibility", {
 					el.addEventListener('keydown', function(e) {
 						if (e.key === 'Enter' || e.key === ' ') {
 							e.preventDefault();
+							if (e.repeat) return;
 							el.dataset.shiftHeld = e.shiftKey ? '1' : '0';
 							el.click();
 						}
@@ -3204,6 +3227,16 @@ Game.registerMod("screen reader accessibility", {
 
 		// Label garden tools - they use ID format: gardenTool-{id}
 		// Tool keys: 'info', 'harvestAll', 'freeze', 'convert'
+		var bindToolKey = function(el) {
+			if (el.getAttribute('data-a11y-kb')) return;
+			el.setAttribute('data-a11y-kb', '1');
+			el.addEventListener('keydown', function(e) {
+				if (e.key === 'Enter' || e.key === ' ') {
+					e.preventDefault();
+					if (!e.repeat) el.click();
+				}
+			});
+		};
 		if (g.tools) {
 			for (var toolKey in g.tools) {
 				var tool = g.tools[toolKey];
@@ -3215,35 +3248,44 @@ Game.registerMod("screen reader accessibility", {
 					lbl = 'Garden effects and tips';
 				} else if (toolKey === 'harvestAll') {
 					lbl = 'Harvest all plants. Harvests all plants including immature ones';
-					// Wrap harvestAll to announce what was harvested with maturity stages
-					if (!g._a11yHarvestAllWrapped) {
+					// Wrap harvestAll to announce confirmed removals with their pre-harvest stages.
+					if (!g._a11yHarvestAllWrapped && typeof g.harvestAll === 'function') {
 						g._a11yHarvestAllWrapped = true;
 						var origHarvestAll = g.harvestAll;
 						g.harvestAll = function(type, mature, mortal) {
+							var farm = Game.Objects['Farm'];
+							if (this !== g || !farm || farm.minigame !== g || !g.plot) {
+								return origHarvestAll.apply(this, arguments);
+							}
 							var stages = ['bud', 'sprout', 'bloom', 'mature'];
 							var snapshot = [];
+							// Native harvestAll owns eligibility. Observe the tiles it actually empties.
 							for (var y = 0; y < 6; y++) {
 								for (var x = 0; x < 6; x++) {
 									var tile = g.plot[y] && g.plot[y][x];
 									if (!tile || tile[0] < 1) continue;
 									var p = g.plantsById[tile[0] - 1];
 									if (!p) continue;
-									if (type && p !== type) continue;
-									if (mortal && p.immortal) continue;
-									if (mature && tile[1] < p.mature) continue;
 									var stage = 1;
 									if (tile[1] >= p.mature) stage = 4;
 									else if (tile[1] >= p.mature * 0.666) stage = 3;
 									else if (tile[1] >= p.mature * 0.333) stage = 2;
-									snapshot.push(p.name + ' (' + stages[stage - 1] + ')');
+									snapshot.push({ x: x, y: y, label: p.name + ' (' + stages[stage - 1] + ')' });
 								}
 							}
-							origHarvestAll.call(g, type, mature, mortal);
-							if (snapshot.length > 0) {
-								Game.mods['screen reader accessibility'].gardenAnnounce('Harvested ' + snapshot.length + ' plant' + (snapshot.length !== 1 ? 's' : '') + ': ' + snapshot.join(', '));
-							} else {
-								Game.mods['screen reader accessibility'].gardenAnnounce('No plants to harvest');
+							var result = origHarvestAll.apply(this, arguments);
+							if (Game.Objects['Farm'] !== farm || farm.minigame !== g) return result;
+							var harvested = [];
+							for (var i = 0; i < snapshot.length; i++) {
+								var plant = snapshot[i];
+								if (MOD.recordGardenRemoval(g, plant.x, plant.y)) harvested.push(plant.label);
 							}
+							if (harvested.length > 0) {
+								MOD.gardenAnnounce('Harvested ' + harvested.length + ' plant' + (harvested.length !== 1 ? 's' : '') + ': ' + harvested.join(', '));
+							} else {
+								MOD.gardenAnnounce(snapshot.length ? 'No plants harvested' : 'No plants to harvest');
+							}
+							return result;
 						};
 					}
 				} else if (toolKey === 'freeze') {
@@ -3256,21 +3298,7 @@ Game.registerMod("screen reader accessibility", {
 				toolEl.setAttribute('aria-label', lbl);
 				MOD.setAttributeIfChanged(toolEl, 'role', 'button');
 				MOD.setAttributeIfChanged(toolEl, 'tabindex', '0');
-				if (!toolEl.getAttribute('data-a11y-kb')) {
-					toolEl.setAttribute('data-a11y-kb', '1');
-					(function(el, isInfo) {
-						el.addEventListener('keydown', function(e) {
-							if (e.key === 'Enter' || e.key === ' ') {
-								e.preventDefault();
-								if (isInfo) {
-									Game.mods['screen reader accessibility'].showGardenInfoAccessible();
-								} else {
-									el.click();
-								}
-							}
-						});
-					})(toolEl, toolKey === 'info');
-				}
+				if (toolKey !== 'info') bindToolKey(toolEl);
 			}
 		}
 		// Also try to find tools by numeric ID (0, 1, 2, 3)
@@ -3286,21 +3314,7 @@ Game.registerMod("screen reader accessibility", {
 				toolEl.setAttribute('aria-label', labels[i] || 'Garden tool ' + i);
 				MOD.setAttributeIfChanged(toolEl, 'role', 'button');
 				MOD.setAttributeIfChanged(toolEl, 'tabindex', '0');
-				if (!toolEl.getAttribute('data-a11y-kb')) {
-					toolEl.setAttribute('data-a11y-kb', '1');
-					(function(el, isInfo) {
-						el.addEventListener('keydown', function(e) {
-							if (e.key === 'Enter' || e.key === ' ') {
-								e.preventDefault();
-								if (isInfo) {
-									Game.mods['screen reader accessibility'].showGardenInfoAccessible();
-								} else {
-									el.click();
-								}
-							}
-						});
-					})(toolEl, i === 0);
-				}
+				if (i !== 0) bindToolKey(toolEl);
 			}
 		}
 
@@ -3318,11 +3332,11 @@ Game.registerMod("screen reader accessibility", {
 				if (e.key === 'Enter' || e.key === ' ') {
 					e.preventDefault();
 					e.stopPropagation();
-					Game.mods['screen reader accessibility'].toggleGardenInfoPanel();
+					if (!e.repeat) MOD.toggleGardenInfoPanel();
 				}
 			});
 			infoBtn.addEventListener('click', function(e) {
-				Game.mods['screen reader accessibility'].toggleGardenInfoPanel();
+				MOD.toggleGardenInfoPanel();
 			});
 		}
 
@@ -3342,21 +3356,27 @@ Game.registerMod("screen reader accessibility", {
 					return;
 				}
 				var names = {};
+				var harvested = 0;
 				for (var i = 0; i < plants.length; i++) {
-					garden.harvest(plants[i].x, plants[i].y);
-					names[plants[i].name] = (names[plants[i].name] || 0) + 1;
+					var plant = plants[i];
+					garden.harvest(plant.x, plant.y);
+					if (!MOD.recordGardenRemoval(garden, plant.x, plant.y)) continue;
+					harvested++;
+					names[plant.name] = (names[plant.name] || 0) + 1;
 				}
 				var nameList = [];
 				for (var n in names) {
 					nameList.push(names[n] > 1 ? names[n] + ' ' + n : n);
 				}
-				MOD.gardenAnnounce('Harvested ' + plants.length + ' mature plant' + (plants.length !== 1 ? 's' : '') + ': ' + nameList.join(', '));
+				MOD.gardenAnnounce(harvested
+				? 'Harvested ' + harvested + ' mature plant' + (harvested !== 1 ? 's' : '') + ': ' + nameList.join(', ')
+				: 'No mature plants harvested');
 				MOD.updateGardenPanelStatus();
 			});
 			harvestMatureBtn.addEventListener('keydown', function(e) {
 				if (e.key === 'Enter' || e.key === ' ') {
 					e.preventDefault();
-					harvestMatureBtn.click();
+					if (!e.repeat) harvestMatureBtn.click();
 				}
 			});
 			harvestAllBtn.parentNode.insertBefore(harvestMatureBtn, harvestAllBtn.nextSibling);
@@ -3409,7 +3429,7 @@ Game.registerMod("screen reader accessibility", {
 					el.addEventListener('keydown', function(e) {
 						if (e.key === 'Enter' || e.key === ' ') {
 							e.preventDefault();
-							el.click();
+							if (!e.repeat) el.click();
 						}
 					});
 				})(soilEl, soil.id);
@@ -3633,16 +3653,9 @@ Game.registerMod("screen reader accessibility", {
 			plant: plant
 		};
 	},
-	// Announce message via Garden live region
+	// Garden updates share the live region, including its priority and modal rules.
 	gardenAnnounce: function(message) {
-		// Try garden virtual panel live region first, then fall back to global announcer
-		var liveRegion = l('a11yGardenLiveRegion') || l('srAnnouncer');
-		if (liveRegion) {
-			liveRegion.textContent = '';
-			setTimeout(function() {
-				liveRegion.textContent = message;
-			}, 50);
-		}
+		this.announce(message);
 	},
 	// Toggle collapsible garden information panel
 	toggleGardenInfoPanel: function() {
@@ -3816,6 +3829,14 @@ Game.registerMod("screen reader accessibility", {
 			effectsSection.appendChild(effectDiv);
 		});
 	},
+	// Only call for a previously occupied tile, after the native action.
+	recordGardenRemoval: function(g, x, y) {
+		var tile = g.plot && g.plot[y] && g.plot[y][x];
+		if (!tile || tile[0] !== 0) return false;
+		// Don't announce a confirmed manual removal again as natural decay.
+		if (this.gardenPlotSnapshot) this.gardenPlotSnapshot[x + ',' + y] = null;
+		return true;
+	},
 	// Harvest plant at plot
 	harvestPlot: function(x, y) {
 		var MOD = this;
@@ -3827,11 +3848,10 @@ Game.registerMod("screen reader accessibility", {
 			return;
 		}
 		g.harvest(x, y);
-		if (info.isMature) {
-			MOD.gardenAnnounce('Harvested ' + info.name + ' from row ' + (y+1) + ', column ' + (x+1));
-		} else {
-			MOD.gardenAnnounce('Removed ' + info.name + ' from row ' + (y+1) + ', column ' + (x+1));
-		}
+		var removed = MOD.recordGardenRemoval(g, x, y);
+		var action = removed ? (info.isMature ? 'Harvested ' : 'Removed ')
+			: (info.isMature ? 'Could not harvest ' : 'Could not remove ');
+		MOD.gardenAnnounce(action + info.name + ' from row ' + (y+1) + ', column ' + (x+1));
 		MOD.updatePlotButton(x, y);
 	},
 	// Plant at plot (uses selected seed)
@@ -3886,15 +3906,20 @@ Game.registerMod("screen reader accessibility", {
 	handleTileActivation: function(x, y) {
 		var MOD = this;
 		if (!MOD.gardenReady()) return;
-		var g = Game.Objects['Farm'].minigame;
+		var farm = Game.Objects['Farm'];
+		var g = farm.minigame;
 		var seedBefore = g.seedSelected;
 		var seedName = (seedBefore >= 0 && g.plantsById[seedBefore])
 			? g.plantsById[seedBefore].name : '';
 		MOD.plantAtPlot(x, y);
 		// Announce seed deselection (game resets seedSelected after planting unless Shift held)
 		if (seedBefore >= 0 && g.seedSelected < 0) {
-			setTimeout(function() {
-				MOD.gardenAnnounce(seedName + ' seed deselected. Hold Shift while planting to keep seed selected');
+			clearTimeout(MOD._gardenSeedReminder);
+			MOD._gardenSeedReminder = setTimeout(function() {
+				MOD._gardenSeedReminder = null;
+				if (Game.Objects['Farm'] === farm && farm.minigame === g && farm.onMinigame && !Game.onMenu && g.seedSelected < 0) {
+					MOD.gardenAnnounce(seedName + ' seed deselected. Hold Shift while planting to keep seed selected');
+				}
 			}, 800);
 		}
 		// Update tile label after planting/harvesting
@@ -5793,20 +5818,33 @@ Game.registerMod("screen reader accessibility", {
 	},
 	wrapPermanentSlotFunctions: function() {
 		var MOD = this;
+		function afterPickerRender(id, label) {
+			if (!Game.promptOn) return;
+			var picker = l(id);
+			if (!picker) return;
+			var build = MOD._promptBuild;
+			setTimeout(function() {
+				// The same ID (or even the same node) can belong to a newer prompt.
+				if (Game.promptOn && build === MOD._promptBuild && l(id) === picker) label();
+			}, 50);
+		}
 		// Wrap Game.AssignPermanentSlot so we can label the upgrade picker prompt
 		if (Game.AssignPermanentSlot) {
 			var origAssign = Game.AssignPermanentSlot;
 			Game.AssignPermanentSlot = function(slot) {
-				origAssign.apply(this, arguments);
+				var result = origAssign.apply(this, arguments);
 				// Label the crates in the prompt after it renders
-				setTimeout(function() { MOD.labelPermanentUpgradePrompt(); }, 50);
+				afterPickerRender('promptContentPickPermaUpgrade', function() { MOD.labelPermanentUpgradePrompt(); });
+				return result;
 			};
 		}
 		// Wrap Game.PutUpgradeInPermanentSlot to announce selections and relabel
 		if (Game.PutUpgradeInPermanentSlot) {
 			var origPut = Game.PutUpgradeInPermanentSlot;
+			var permanentSelection = 0;
 			Game.PutUpgradeInPermanentSlot = function(upgrade, slot) {
-				origPut.apply(this, arguments);
+				var result = origPut.apply(this, arguments);
+				var selection = ++permanentSelection;
 				// Announce the selected upgrade. Forced: this fires from inside the
 				// game's own prompt, which announce() otherwise suppresses.
 				var upg = Game.UpgradesById[upgrade];
@@ -5814,8 +5852,11 @@ Game.registerMod("screen reader accessibility", {
 					var name = upg.dname || upg.name;
 					MOD.announce('Selected: ' + name, true);
 				}
-				// Relabel the selected upgrade display
-				setTimeout(function() { MOD.labelPermanentUpgradePromptSelected(); }, 50);
+				// Selecting again can replace the preview without rebuilding the picker.
+				afterPickerRender('promptContentPickPermaUpgrade', function() {
+					if (selection === permanentSelection) MOD.labelPermanentUpgradePromptSelected();
+				});
+				return result;
 			};
 		}
 		// Wrap Game.PickAscensionMode to label challenge mode crates in the prompt
@@ -5829,10 +5870,11 @@ Game.registerMod("screen reader accessibility", {
 				// ClosePrompt clears it (src/main.js:6349). A dataset flag
 				// cannot work here, because the prompt div itself is recreated.
 				var wasOpen = !!Game.promptOn;
-				origPick.apply(this, arguments);
-				setTimeout(function() {
+				var result = origPick.apply(this, arguments);
+				afterPickerRender('promptContentPickChallengeMode', function() {
 					MOD.labelChallengeModePrompt(wasOpen ? 'refresh' : 'open');
-				}, 50);
+				});
+				return result;
 			};
 		}
 		// Wrap Game.UpdateAscensionModePrompt to re-label the button after it rebuilds
@@ -5939,8 +5981,8 @@ Game.registerMod("screen reader accessibility", {
 		var MOD = this;
 		var promptContent = l('promptContentPickPermaUpgrade');
 		if (!promptContent) return;
-		// Label all upgrade crate buttons in the picker list
-		var crates = promptContent.querySelectorAll('button.crate[data-id]');
+		// The slot preview is also a crate button, but only the list offers choices.
+		var crates = promptContent.querySelectorAll('.crateBox button.crate[data-id]');
 		crates.forEach(function(crate) {
 			var upgId = parseInt(crate.getAttribute('data-id'));
 			var upg = Game.UpgradesById[upgId];
@@ -5969,7 +6011,10 @@ Game.registerMod("screen reader accessibility", {
 			promptContent.dataset.a11yFocused = 'true';
 			MOD.announce(crates.length + ' upgrade' + (crates.length === 1 ? '' : 's') + ' available to slot', true);
 			if (crates.length > 0) {
-				try { crates[0].focus(); MOD.promptFocusClaimed = true; } catch(e) {}
+				try {
+					crates[0].focus();
+					if (document.activeElement === crates[0]) MOD.promptFocusClaimed = true;
+				} catch(e) {}
 			}
 		}
 	},
@@ -6179,8 +6224,7 @@ Game.registerMod("screen reader accessibility", {
 	},
 	setupPermanentSlot: function(slotEl, slotIndex) {
 		var MOD = this;
-		if (!slotEl || slotEl.dataset.a11ySlotEnhanced) return;
-		slotEl.dataset.a11ySlotEnhanced = 'true';
+		if (!slotEl) return;
 		// Get current upgrade in slot
 		var currentUpgrade = Game.permanentUpgrades[slotIndex];
 		var currentName = 'Empty';
@@ -6190,9 +6234,12 @@ Game.registerMod("screen reader accessibility", {
 		var lbl = 'Permanent upgrade slot ' + (slotIndex + 1) + '. ';
 		lbl += currentUpgrade === -1 ? 'Empty. ' : 'Contains: ' + currentName + '. ';
 		lbl += 'Click to select an upgrade.';
-		slotEl.setAttribute('aria-label', lbl);
+		MOD.setAttributeIfChanged(slotEl, 'aria-label', lbl);
 		MOD.setAttributeIfChanged(slotEl, 'role', 'button');
 		MOD.setAttributeIfChanged(slotEl, 'tabindex', '0');
+		// Contents can change without replacing the slot or its listeners.
+		if (slotEl.dataset.a11ySlotEnhanced) return;
+		slotEl.dataset.a11ySlotEnhanced = 'true';
 		// Override click to show accessible selection dialog
 		slotEl.addEventListener('click', function(e) {
 			if (e.isTrusted || e.a11yTriggered) {
@@ -6204,7 +6251,7 @@ Game.registerMod("screen reader accessibility", {
 		slotEl.addEventListener('keydown', function(e) {
 			if (e.key === 'Enter' || e.key === ' ') {
 				e.preventDefault();
-				MOD.showUpgradeSelectionDialog(slotIndex);
+				if (!e.repeat) MOD.showUpgradeSelectionDialog(slotIndex);
 			}
 		});
 	},
@@ -6249,32 +6296,37 @@ Game.registerMod("screen reader accessibility", {
 		instructions.textContent = availableUpgrades.length + ' upgrades available. Use Tab to navigate, Enter to select, Escape to cancel.';
 		instructions.style.cssText = 'margin:0 0 15px 0;font-size:14px;color:#ccc;';
 		dialog.appendChild(instructions);
+		function closeDialog() {
+			if (l('a11yUpgradeDialog') !== dialog) return;
+			dialog.remove();
+			var opener = l('permanentUpgradeSlot' + slotIndex);
+			if (opener) {
+				MOD.setupPermanentSlot(opener, slotIndex);
+				if (!Game.promptOn) opener.focus();
+			}
+		}
 		// Clear slot button
 		var clearBtn = document.createElement('button');
 		clearBtn.type = 'button';
 		clearBtn.textContent = 'Clear slot (remove upgrade)';
 		clearBtn.style.cssText = 'display:block;width:100%;padding:12px;margin:5px 0;background:#444;border:2px solid #666;color:#fff;cursor:pointer;text-align:left;font-size:14px;';
 		clearBtn.addEventListener('click', function() {
+			if (l('a11yUpgradeDialog') !== dialog || Game.promptOn) return;
 			Game.permanentUpgrades[slotIndex] = -1;
 			// Forced: spoken from inside our own modal dialog.
 			MOD.announce('Slot ' + (slotIndex + 1) + ' cleared.', true);
-			dialog.remove();
-			// Reset slot enhancement flag so it updates
-			var slotEl = l('permanentUpgradeSlot' + slotIndex);
-			if (slotEl) slotEl.dataset.a11ySlotEnhanced = '';
-			MOD.enhancePermanentUpgradeSlots();
-		});
-		clearBtn.addEventListener('keydown', function(e) {
-			if (e.key === 'Escape') { dialog.remove(); }
+			closeDialog();
 		});
 		dialog.appendChild(clearBtn);
 		// Upgrade list - using visible buttons
 		var listLabel = document.createElement('h3');
+		listLabel.id = 'a11yAvailableUpgrades';
 		listLabel.textContent = 'Available Upgrades:';
 		listLabel.style.cssText = 'margin:15px 0 10px 0;color:#fc0;font-size:14px;';
 		dialog.appendChild(listLabel);
 		var listContainer = document.createElement('div');
-		listContainer.setAttribute('role', 'list');
+		listContainer.setAttribute('role', 'group');
+		listContainer.setAttribute('aria-labelledby', listLabel.id);
 		listContainer.style.cssText = 'max-height:350px;overflow-y:auto;border:1px solid #666;padding:5px;background:#111;';
 		if (availableUpgrades.length === 0) {
 			var noUpgrades = document.createElement('p');
@@ -6285,7 +6337,6 @@ Game.registerMod("screen reader accessibility", {
 			availableUpgrades.forEach(function(upg, idx) {
 				var option = document.createElement('button');
 				option.type = 'button';
-				option.setAttribute('role', 'listitem');
 				var upgName = upg.dname || upg.name;
 				var upgDesc = MOD.stripHtml(upg.desc || '');
 				// Visible text shows name, aria-label includes description
@@ -6295,17 +6346,13 @@ Game.registerMod("screen reader accessibility", {
 				option.addEventListener('focus', function() { option.style.background = '#555'; option.style.borderColor = '#fc0'; });
 				option.addEventListener('blur', function() { option.style.background = '#333'; option.style.borderColor = '#555'; });
 				option.addEventListener('click', function() {
+					if (l('a11yUpgradeDialog') !== dialog || Game.promptOn) return;
 					Game.permanentUpgrades[slotIndex] = upg.id;
 					// Forced: spoken from inside our own modal dialog.
 					MOD.announce('Set ' + upgName + ' in slot ' + (slotIndex + 1) + '.', true);
-					dialog.remove();
-					// Reset slot enhancement flag so it updates
-					var slotEl = l('permanentUpgradeSlot' + slotIndex);
-					if (slotEl) slotEl.dataset.a11ySlotEnhanced = '';
-					MOD.enhancePermanentUpgradeSlots();
+					closeDialog();
 				});
 				option.addEventListener('keydown', function(e) {
-					if (e.key === 'Escape') { dialog.remove(); }
 					if (e.key === 'ArrowDown') {
 						e.preventDefault();
 						var next = option.nextElementSibling;
@@ -6326,13 +6373,11 @@ Game.registerMod("screen reader accessibility", {
 		cancelBtn.type = 'button';
 		cancelBtn.textContent = 'Cancel';
 		cancelBtn.style.cssText = 'display:block;width:100%;padding:12px;margin-top:15px;background:#600;border:2px solid #900;color:#fff;cursor:pointer;font-size:14px;';
-		cancelBtn.addEventListener('click', function() { dialog.remove(); });
-		cancelBtn.addEventListener('keydown', function(e) {
-			if (e.key === 'Escape') { dialog.remove(); }
-		});
+		cancelBtn.addEventListener('click', closeDialog);
 		dialog.appendChild(cancelBtn);
 		// Add to page - visible on screen
 		document.body.appendChild(dialog);
+		MOD.discardBackgroundAnnouncements();
 		// Focus first upgrade button or clear button
 		var firstUpgrade = listContainer.querySelector('button');
 		if (firstUpgrade) {
@@ -6340,11 +6385,22 @@ Game.registerMod("screen reader accessibility", {
 		} else {
 			clearBtn.focus();
 		}
-		// Handle escape key on dialog
+		// Keep Tab inside the modal. Escape must not also close a background panel.
 		dialog.addEventListener('keydown', function(e) {
-			if (e.key === 'Escape') { dialog.remove(); }
+			if (e.key === 'Escape') {
+				e.preventDefault();
+				e.stopPropagation();
+				closeDialog();
+			} else if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+				if (e.target === (e.shiftKey ? clearBtn : cancelBtn)) {
+					e.preventDefault();
+					(e.shiftKey ? cancelBtn : clearBtn).focus();
+				}
+			} else if (e.repeat && (e.key === 'Enter' || e.key === ' ')) {
+				e.preventDefault();
+			}
 		});
-		MOD.announce('Upgrade selection dialog opened for slot ' + (slotIndex + 1) + '. ' + availableUpgrades.length + ' upgrades available. Use Tab to navigate.', true);
+		MOD.announce('Upgrade selection dialog opened for slot ' + (slotIndex + 1) + '. ' + availableUpgrades.length + ' upgrades available. Use Tab to navigate.', true, dialog);
 	},
 	enhanceHeavenlyUpgrades: function() {
 		var MOD = this;
@@ -6569,17 +6625,20 @@ Game.registerMod("screen reader accessibility", {
 			MOD.lastGrimoireOpen = wizTower.onMinigame;
 		}
 		// Detect minigame loads and enhance immediately on first availability
-		var minigameBuildings = ['Farm', 'Bank', 'Temple', 'Wizard tower'];
+		var farm = Game.Objects['Farm'];
+		var garden = farm && farm.minigame;
+		// Garden builders can outlive a reset or be replaced independently of the Garden.
+		if (garden && (!MOD._gardenSession || MOD._gardenSession.garden !== garden ||
+			(typeof garden.buildPanel === 'function' && garden.buildPanel._a11yGardenBuilderFor !== garden) ||
+			(typeof garden.buildPlot === 'function' && garden.buildPlot._a11yGardenBuilderFor !== garden))) {
+			MOD.enhanceGardenMinigame();
+		}
+		var minigameBuildings = ['Bank', 'Temple', 'Wizard tower'];
 		for (var mi = 0; mi < minigameBuildings.length; mi++) {
 			var mbName = minigameBuildings[mi];
 			var mb = Game.Objects[mbName];
 			if (mb && mb.minigame && !MOD.minigameInitDone[mbName]) {
-				if (mbName === 'Farm') {
-					if (MOD.gardenReady()) {
-						MOD.minigameInitDone[mbName] = true;
-						MOD.enhanceGardenMinigame();
-					}
-				} else if (mbName === 'Temple') {
+				if (mbName === 'Temple') {
 					if (MOD.pantheonReady()) {
 						MOD.minigameInitDone[mbName] = true;
 						MOD.enhancePantheonMinigame();
@@ -6631,9 +6690,6 @@ Game.registerMod("screen reader accessibility", {
 			}
 			// Update Garden panel when Farm minigame is visible
 			if (MOD.gardenReady() && Game.Objects['Farm'].onMinigame) {
-				if (!MOD.gardenBuildPanelWrapped) {
-					MOD.enhanceGardenMinigame();
-				}
 				MOD.updateGardenPanelStatus();
 			}
 			// Track garden plot changes in background (keeps snapshot current); announcements only fire when garden is open
@@ -8154,7 +8210,7 @@ Game.registerMod("screen reader accessibility", {
 		var descriptor = App.mods && App.mods[id];
 		return !!(mod && mod.init === 0 && !(descriptor && descriptor.disabled));
 	},
-	// Adapter for the observed Greenhouse 1.5 UI. No automation calls,
+	// Adapter for the observed Greenhouse 1.5 and 1.6.1 UI. No automation calls,
 	// render-function replacement or global keyboard interception belong here.
 	initGreenhouseAccessibility: function() {
 		if (typeof App === 'undefined' || !App) return;
@@ -8439,7 +8495,9 @@ Game.registerMod("screen reader accessibility", {
 		}
 		if (MOD._greenhouseFailure && MOD._greenhouseFailure.mod === mod && MOD._greenhouseFailure.root === root) return;
 		try {
-			if (mod.version !== '1.5' || typeof mod.getSettings !== 'function' || typeof mod.getHelp !== 'function') throw new Error('Unsupported version or missing state/help API');
+			if ((mod.version !== '1.5' && mod.version !== '1.6.1') || typeof mod.getSettings !== 'function' || typeof mod.getHelp !== 'function') {
+				throw new Error('Unsupported version or missing state/help API');
+			}
 			if (!root.querySelector('.ggTitle') || !root.querySelector('#ggMode-off') || !root.querySelector('#ggTab-settings') || !root.querySelector('#ggTabSettings')) throw new Error('Unsupported panel structure');
 			var settings = mod.getSettings();
 			if (!settings || typeof settings.mode !== 'string' || typeof settings.tab !== 'string') throw new Error('Unavailable mode or page state');

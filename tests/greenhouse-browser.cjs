@@ -29,7 +29,8 @@ const shortcutEnd = frozenSource.indexOf('function writeFCButton(', shortcutStar
 if (shortcutStart < 0 || shortcutEnd < 0) throw Error('Native shortcut extraction boundaries changed');
 const frozenShortcuts = frozenSource.slice(shortcutStart, shortcutEnd);
 const end = native.lastIndexOf('})();');
-if (end < 0 || !native.includes("var VERSION  = '1.5';")) throw Error('Unsupported native fixture source.');
+const sourceVersion = /^var VERSION\s*=\s*'([^']+)';/m.exec(native)?.[1];
+if (end < 0 || !['1.5', '1.6.1'].includes(sourceVersion)) throw Error('Unsupported native fixture source.');
 // Test-only access to private UI producers. Their original bodies and event
 // handlers remain intact; this export is inserted only into the scratch fixture.
 const instrumented = native.slice(0, end) + 'globalThis.greenhouseFixture={buildPanel:buildPanel,refreshPanel:refreshPanel};\n' + native.slice(end);
@@ -70,6 +71,7 @@ function key(el,key,extra={}){if(!el)return null;const keyCode=/^[a-z]$/i.test(k
 try{
  if(document.readyState!=='complete')await new Promise(resolve=>window.addEventListener('load',resolve,{once:true}));
  const mod=Game.mods['screen reader accessibility'],native=Game.mods['grandpas greenhouse'];
+ const nativeVersion=native.version,hasSoilSetting=nativeVersion==='1.6.1';
  const snapshot=phase=>focusSnapshots.push({phase,hasFocus:document.hasFocus(),active:document.activeElement?.id||null,remembered:mod._greenhouseAccessibility?.focused?.id||null,connected:mod._greenhouseAccessibility?.focused?.isConnected});
  window.focus();
  check('isolated fixture document receives focus events',document.hasFocus());
@@ -103,10 +105,11 @@ try{
  check('settings opens through native page handler',settings.tab==='settings'&&l('ggTabSettings').style.display!=='none');
  check('opening settings preserves automation mode',settings.mode==='off');
  check('settings control reports its page state',l('ggTab-settings').getAttribute('aria-pressed')==='true');
- check('native settings group headings exist',l('ggTabSettings').querySelectorAll('.ggSubHead[role="heading"][aria-level="5"]').length===4);
+ check('native settings group headings exist',l('ggTabSettings').querySelectorAll('.ggSubHead[role="heading"][aria-level="5"]').length===(hasSoilSetting?5:4));
  const boxes=[...root.querySelectorAll('.ggSetItem input[type="checkbox"]')];
- check('all six native checkboxes retained',boxes.length===6&&boxes.every(box=>!box.hasAttribute('role')));
+ check('all native checkboxes retained',boxes.length===(hasSoilSetting?7:6)&&boxes.every(box=>!box.hasAttribute('role')));
  check('each checkbox has original visible help',boxes.every(box=>l(box.getAttribute('aria-describedby'))===box.closest('.ggSetItem').querySelector('.ggSetHelp')));
+ if(hasSoilSetting) check('auto-soil stays off and has its native help',boxes.includes(l('ggSet-autoSoil'))&&!l('ggSet-autoSoil').checked&&settings.autoSoil===false&&!!l(l('ggSet-autoSoil').getAttribute('aria-describedby'))?.textContent);
  const box=l('ggSet-bankNew'),beforeChecked=settings.bankNew;box.click();
  check('native checkbox activation updates its setting once',settings.bankNew===!beforeChecked&&box.checked===settings.bankNew);
  check('checkbox has no duplicate live confirmation',submitted.length===0);
@@ -241,7 +244,7 @@ try{
  const beforeUnsupported=native.save();native.version='9.9';tick();tick();
  check('unknown version refuses adaptation without changing data',mod._greenhouseAccessibility===null&&native.save()===beforeUnsupported);
  check('unsupported-version warning is emitted once',submitted.length===1);
- native.version='1.5';root.remove();root=greenhouseFixture.buildPanel(l('gardenContent'));greenhouseFixture.refreshPanel();tick();
+ native.version=nativeVersion;root.remove();root=greenhouseFixture.buildPanel(l('gardenContent'));greenhouseFixture.refreshPanel();tick();
  check('fresh supported panel recovers locally',!!mod._greenhouseAccessibility);
  const oldGetter=native.getSettings;native.getSettings=()=>{throw Error('fixture read failure');};tick();tick();
  check('failing optional API is contained and warned once',mod._greenhouseAccessibility===null&&submitted.length===2);

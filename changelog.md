@@ -1,5 +1,13 @@
 # Cookie Clicker Access - Changelog
 
+## Version 15.0.1
+
+2026-12-15
+
+- The permanent upgrade picker focuses the first selectable upgrade and leaves the hidden preview out of the count. Closing or replacing a picker stops its delayed focus changes.
+- Garden arrow keys move from the tile you're on. Holding Enter or Space no longer repeats a tile action, and harvest announcements report only plants that were removed.
+- Steam support now includes Grandpa's Greenhouse 1.6.1, with screen reader help for its Soil checkbox. Version 1.5 is still supported.
+
 ## Version 15.0
 
 2026-11-04

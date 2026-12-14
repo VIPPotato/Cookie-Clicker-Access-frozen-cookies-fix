@@ -4,7 +4,7 @@ Cookie Clicker Access makes the game playable with a screen reader. It adds ARIA
 navigation, a heading structure and spoken announcements to the game's interface, and it covers the
 minigames as well as the main screen. NVDA, JAWS, Narrator and VoiceOver all work with it.
 
-This README describes version 15.0. The mod runs on the Steam build of Cookie Clicker and on the web version through Tampermonkey.
+This README describes version 15.0.1. The mod runs on the Steam build of Cookie Clicker and on the web version through Tampermonkey.
 
 This fork exists because of one specific defect: with the upstream mod loaded, Golden Cookies could
 not be clicked at all while Frozen Cookies was running. That is fixed here. The full list of
@@ -21,8 +21,8 @@ Subscribe on the Steam Workshop:
 [Screen Reader Accessibility Enhancements](https://steamcommunity.com/sharedfiles/filedetails/?id=3807399658)
 
 Steam downloads it and the game picks it up on the next launch. Open Options, then Mods, and check
-that **Screen Reader Accessibility Enhancements** is enabled. Version 15.0 announces
-"Screen Reader Accessibility mod version 15.0 loaded." when it starts. The Workshop item and GitHub downloads are updated separately, so check the announced version after installing.
+that **Screen Reader Accessibility Enhancements** is enabled. Version 15.0.1 announces
+"Screen Reader Accessibility mod version 15.0.1 loaded." when it starts. The Workshop item and GitHub downloads are updated separately, so check the announced version after installing.
 
 ### Remove the older accessibility mod first
 
@@ -43,7 +43,7 @@ Two places to check:
 Restart the game after removing them. If you previously installed this mod by copying files into
 `mods\local\`, the Workshop copy replaces that install, so the local folder has to go.
 
-Old saved mod data under the previous ID is left under that ID. Version 15.0 saves no accessibility preferences and ignores older support opt-outs. Greenhouse and Frozen Cookies keep their own settings; those are separate from this mod's data. You can clear the old accessibility key under Options, Mod data.
+Old saved mod data under the previous ID is left under that ID. Version 15.0.1 saves no accessibility preferences and ignores older support opt-outs. Greenhouse and Frozen Cookies keep their own settings; those are separate from this mod's data. You can clear the old accessibility key under Options, Mod data.
 
 ### Manual install without the Workshop
 
@@ -77,7 +77,7 @@ at version 13.8. Everything below was added here.
 
 ### Automatic support for Greenhouse and Frozen Cookies on Steam
 
-Steam support covers Grandpa's Greenhouse 1.5 and Frozen Cookies 2.052.8, branch `erb-`. Each integration starts automatically when its supported mod is enabled, loaded and ready. There is no separate accessibility-support switch in Options. Missing, disabled or still-loading mods are left alone, without absence notices. Detection does not install either mod, enable it or change its automation settings.
+Steam support covers Grandpa's Greenhouse versions 1.5 and 1.6.1 and Frozen Cookies 2.052.8, branch `erb-`. Each integration starts automatically when its supported mod is enabled, loaded and ready. There is no separate accessibility-support switch in Options. Missing, disabled or still-loading mods are left alone, without absence notices. Detection does not install either mod, enable it or change its automation settings.
 
 The Greenhouse panel has headings, labelled automation modes and settings, breeding targets and readable layout previews. Its layout controls support choosing, creating, renaming, duplicating, deleting, importing, exporting and painting layouts with the keyboard. Tab moves through the controls; Enter or Space activates a button. Escape cancels its name/import dialogs and the layout-wipe confirmation. Native text fields, validation and confirmation still handle the actions.
 
@@ -182,7 +182,7 @@ The repository carries a test harness at `tests/harness.js`, which upstream does
 ## Mod compatibility
 
 - **[Frozen Cookies fork](https://steamcommunity.com/sharedfiles/filedetails/?id=2816199538):** the shimmer compatibility fix remains in both distributions. Steam also has automatic menu, shortcut and text-readout support for version 2.052.8, branch `erb-`.
-- **[Grandpa's Greenhouse](https://steamcommunity.com/sharedfiles/filedetails/?id=3792850996):** Steam has automatic panel and layout accessibility for version 1.5. The integration leaves its automation settings and native actions in charge.
+- **[Grandpa's Greenhouse](https://steamcommunity.com/sharedfiles/filedetails/?id=3792850996):** Steam has automatic panel and layout accessibility for versions 1.5 and 1.6.1. The integration leaves its automation settings and native actions in charge.
 - **Cookie Garden Helper Reloaded:** automatic planting, harvesting and soil rotation run without
   disturbing the garden grid's arrow key navigation.
 - **CCSE (Cookie Clicker Script Extender):** supported as a mod loader.
@@ -321,7 +321,7 @@ The harness checks the logic, not the screen reader experience.
 - Original mod: [FioraXena](https://github.com/FioraXena/Cookie-Clicker-Enhanced-NVDA-Accessibility-Steam-Only-),
   version 12.
 - Versions 13.0 to 13.8: [Amsel](https://github.com/Amsel142857/Cookie-Clicker-Access).
-- This fork, versions 13.9 to 15.0:
+- This fork, versions 13.9 to 15.0.1:
   [VIPPotato](https://github.com/VIPPotato/Cookie-Clicker-Access-frozen-cookies-fix).
 - Tampermonkey userscript port: [guilevi](https://github.com/guilevi).
 - Cookie Clicker itself: Orteil and DashNet.
