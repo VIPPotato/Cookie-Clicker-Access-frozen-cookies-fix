@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const cp = require('node:child_process');
 const crypto = require('node:crypto');
+const { pathToFileURL } = require('node:url');
 const repo = path.resolve(__dirname, '..');
 const mainPath = process.env.CC_MAIN || path.join(repo, 'main.js');
 const nativePath = process.env.CC_GREENHOUSE || 'D:/Games/Steam/steamapps/common/Cookie Clicker/resources/app/mods/workshop/GrandpasGreenhouse/main.js';
@@ -30,7 +31,7 @@ if (shortcutStart < 0 || shortcutEnd < 0) throw Error('Native shortcut extractio
 const frozenShortcuts = frozenSource.slice(shortcutStart, shortcutEnd);
 const end = native.lastIndexOf('})();');
 const sourceVersion = /^var VERSION\s*=\s*'([^']+)';/m.exec(native)?.[1];
-if (end < 0 || !['1.5', '1.6.1'].includes(sourceVersion)) throw Error('Unsupported native fixture source.');
+if (end < 0 || !['1.5', '1.6.1', '1.6.2'].includes(sourceVersion)) throw Error('Unsupported native fixture source.');
 // Test-only access to private UI producers. Their original bodies and event
 // handlers remain intact; this export is inserted only into the scratch fixture.
 const instrumented = native.slice(0, end) + 'globalThis.greenhouseFixture={buildPanel:buildPanel,refreshPanel:refreshPanel};\n' + native.slice(end);
@@ -71,7 +72,7 @@ function key(el,key,extra={}){if(!el)return null;const keyCode=/^[a-z]$/i.test(k
 try{
  if(document.readyState!=='complete')await new Promise(resolve=>window.addEventListener('load',resolve,{once:true}));
  const mod=Game.mods['screen reader accessibility'],native=Game.mods['grandpas greenhouse'];
- const nativeVersion=native.version,hasSoilSetting=nativeVersion==='1.6.1';
+ const nativeVersion=native.version,hasSoilSetting=nativeVersion==='1.6.1'||nativeVersion==='1.6.2';
  const snapshot=phase=>focusSnapshots.push({phase,hasFocus:document.hasFocus(),active:document.activeElement?.id||null,remembered:mod._greenhouseAccessibility?.focused?.id||null,connected:mod._greenhouseAccessibility?.focused?.isConnected});
  window.focus();
  check('isolated fixture document receives focus events',document.hasFocus());
@@ -250,12 +251,34 @@ try{
  check('failing optional API is contained and warned once',mod._greenhouseAccessibility===null&&submitted.length===2);
  native.getSettings=oldGetter;mod._greenhouseFailure=null;tick();
  check('base-game mod object remains usable after optional failure',typeof mod.populateUpgradeLabel==='function'&&!!mod._greenhouseAccessibility);
+ if(nativeVersion==='1.6.2'){
+  // The native import truncates names at 40 UTF-16 code units. Use its own
+  // dialog and empty layouts, not a manipulated DOM or a live Garden action.
+  key(l('ggTab-layouts'),'Enter');key(action('libImport'),'Enter');
+  const field=l('ggDlgText'),prefix='L'.repeat(39);
+  const fullName=prefix+String.fromCodePoint(0x1f331),shortName=fullName.slice(0,40);
+  const replacementName=prefix+String.fromCharCode(0xfffd);
+  const grid=garden.plot.map(row=>row.map(()=>''));
+  const beforeImport=submitted.length;
+  if(field)field.value=JSON.stringify([{name:fullName,grid},{name:replacementName,grid}]);
+  key(action('dlgOk'),'Enter');
+  const find=name=>[...l('ggLibrary').querySelectorAll('[data-act="libSel"]')].find(el=>el.querySelector('.ggLibName')?.textContent===name);
+  const truncated=find(shortName),replacement=find(replacementName);
+  check('native import truncates the name and keeps both layouts',!!field&&native.getLayouts().some(lay=>lay.name===shortName)&&!!truncated&&!!replacement);
+  check('truncated layout name leaves the adapter available',!!mod._greenhouseAccessibility&&submitted.length===beforeImport&&truncated?.getAttribute('role')==='button'&&truncated.tabIndex===0);
+  check('truncated and replacement-character layout names have distinct focus IDs',!!truncated?.id&&!!replacement?.id&&truncated.id!==replacement.id);
+  if(truncated){truncated.focus();key(truncated,'Enter');}
+  check('opening the truncated layout retains focus on its exact row',native.getEditorLayout()?.name===shortName&&document.activeElement===find(shortName)&&find(shortName)?.getAttribute('aria-pressed')==='true');
+ }
  mod.clearGreenhouseAccessibility();
  check('readiness and refresh never plant or harvest',calls.plant===0&&calls.harvest===0);
  check('combined native UI typing never triggers FC letters or network',calls.nativeShortcuts===0&&calls.network.length===0);
  result.samples={nativeVersion:native.version,modeName:l('ggMode-tend').textContent,settingsCount:boxes.length,originalPanelBytes:original.length,focusEvents,focusSnapshots};
 }catch(error){result.errors.push({message:error.message,stack:error.stack});}
 result.errors.push(...fixtureErrors);
+// Chrome exports the entire DOM as UTF-8. Keep the receipt, not the native
+// markup that can contain a lone surrogate after the layout-name test.
+l('grandpasGreenhousePanel')?.remove();
 l('result').textContent=JSON.stringify(result);
 })();
 `);
@@ -264,11 +287,12 @@ const profile = path.join(scratch, 'chrome-profile');
 fs.writeFileSync(fixture, html);
 try {
   const run = cp.spawnSync(chrome, ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
-    '--disable-extensions', '--disable-background-networking', '--allow-file-access-from-files', '--user-data-dir=' + profile,
-    '--dump-dom', 'file:///' + fixture.replaceAll('\\', '/')], { encoding: 'utf8', timeout: 45000, maxBuffer: 4 * 1024 * 1024 });
+    '--disable-extensions', '--disable-background-networking', '--allow-file-access-from-files', '--enable-logging=stderr',
+    '--user-data-dir=' + profile, '--dump-dom', pathToFileURL(fixture).href], { encoding: 'utf8', timeout: 45000, maxBuffer: 4 * 1024 * 1024 });
   fs.writeFileSync(path.join(scratch, 'chrome.stderr.log'), run.stderr || '');
   const match = (run.stdout || '').match(/<pre id="result">([\s\S]*?)<\/pre>/);
-  if (!match) throw Error('No browser receipt: ' + (run.error?.message || run.stderr));
+  if (!match || !match[1]) throw Error('No browser receipt: Chrome exit ' + run.status + ', output length ' +
+    (run.stdout || '').length + '. ' + (run.error?.message || 'See ' + path.join(scratch, 'chrome.stderr.log')));
   const result = JSON.parse(match[1].replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&'));
   const receipt = { order, mainPath, sourceSha256: sha(source), nativePath, nativeSha256: sha(native),
     frozenPath, frozenSourceSha256: sha(frozenSource), shortcutSpanSha256: sha(frozenShortcuts),

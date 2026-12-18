@@ -710,8 +710,8 @@ Game.registerMod("screen reader accessibility", {
 				MOD.filterUnownedBuildings();
 			}, 100);
 		});
-		Game.Notify('Accessibility Enhanced', 'Version 15.0.1', [10, 0], 6);
-		this.announce('Screen Reader Accessibility mod version 15.0.1 loaded.');
+		Game.Notify('Accessibility Enhanced', 'Version 15.0.2', [10, 0], 6);
+		this.announce('Screen Reader Accessibility mod version 15.0.2 loaded.');
 	},
 	overrideDrawBuildings: function() {
 		var MOD = this;
@@ -8210,7 +8210,7 @@ Game.registerMod("screen reader accessibility", {
 		var descriptor = App.mods && App.mods[id];
 		return !!(mod && mod.init === 0 && !(descriptor && descriptor.disabled));
 	},
-	// Adapter for the observed Greenhouse 1.5 and 1.6.1 UI. No automation calls,
+	// Adapter for Greenhouse 1.5, 1.6.1 and 1.6.2. No automation calls,
 	// render-function replacement or global keyboard interception belong here.
 	initGreenhouseAccessibility: function() {
 		if (typeof App === 'undefined' || !App) return;
@@ -8282,7 +8282,9 @@ Game.registerMod("screen reader accessibility", {
 		if (act === 'paint') key = el.getAttribute('data-x') + ',' + el.getAttribute('data-y');
 		else if (act === 'libSel' && key === null) {
 			var name = el.querySelector('.ggLibName');
-			key = name ? name.textContent : el.getAttribute('data-i');
+			// Native imports can cut a name between surrogate halves. JSON quoting
+			// preserves that code unit and keeps stored names distinct from seed IDs.
+			key = name ? JSON.stringify(name.textContent) : el.getAttribute('data-i');
 		}
 		return 'a11yGreenhouseAction-' + act + (key === null ? '' : '-' + encodeURIComponent(key));
 	},
@@ -8495,7 +8497,7 @@ Game.registerMod("screen reader accessibility", {
 		}
 		if (MOD._greenhouseFailure && MOD._greenhouseFailure.mod === mod && MOD._greenhouseFailure.root === root) return;
 		try {
-			if ((mod.version !== '1.5' && mod.version !== '1.6.1') || typeof mod.getSettings !== 'function' || typeof mod.getHelp !== 'function') {
+			if (['1.5', '1.6.1', '1.6.2'].indexOf(mod.version) === -1 || typeof mod.getSettings !== 'function' || typeof mod.getHelp !== 'function') {
 				throw new Error('Unsupported version or missing state/help API');
 			}
 			if (!root.querySelector('.ggTitle') || !root.querySelector('#ggMode-off') || !root.querySelector('#ggTab-settings') || !root.querySelector('#ggTabSettings')) throw new Error('Unsupported panel structure');

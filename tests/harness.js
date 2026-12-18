@@ -2051,7 +2051,7 @@ section("13. Automatic Greenhouse adapter, independent and presentation only", f
     delete Game.mods['grandpas greenhouse']; MOD.updateGreenhouseAccessibility();
     eq('absent mod leaves no adapter state', MOD._greenhouseAccessibility, null);
 
-    // 1.6.1 keeps the panel contract and adds a native Soil settings group.
+    // Both 1.6.x versions expose the native Soil settings group.
     const soil = new El('div'); soil.className = 'ggSubHead'; soil.textContent = 'Soil';
     const soilItem = new El('div'); soilItem.className = 'ggSetItem';
     const autoSoil = new El('input'); autoSoil.id = 'ggSet-autoSoil'; autoSoil.type = 'checkbox';
@@ -2059,15 +2059,17 @@ section("13. Automatic Greenhouse adapter, independent and presentation only", f
     const pane = replacement.querySelector('#ggTabSettings');
     pane.appendChild(soil); pane.appendChild(soilItem);
     soilItem.appendChild(autoSoil); soilItem.appendChild(soilHelp);
-    Game.mods['grandpas greenhouse'] = { ...greenhouse, version: '1.6.1' };
     const beforeUpdate = JSON.stringify(settings);
-    clearSpoken(); MOD.updateGreenhouseAccessibility(); MOD.updateGreenhouseAccessibility();
-    eq('Greenhouse 1.6.1 adapts the native mode button', l('ggMode-tend').getAttribute('role'), 'button');
-    eq('Greenhouse 1.6.1 exposes the Soil group heading', soil.getAttribute('aria-level'), '5');
-    ok('Greenhouse 1.6.1 associates the native auto-soil help', l(autoSoil.getAttribute('aria-describedby')) === soilHelp);
-    eq('Greenhouse 1.6.1 keeps the auto-soil checkbox native', autoSoil.getAttribute('role'), null);
-    eq('Greenhouse 1.6.1 refresh leaves settings unchanged', JSON.stringify(settings), beforeUpdate);
-    eq('Greenhouse 1.6.1 refresh stays silent', spoken.length, 0);
+    for (const version of ['1.6.1', '1.6.2']) {
+      Game.mods['grandpas greenhouse'] = { ...greenhouse, version };
+      clearSpoken(); MOD.updateGreenhouseAccessibility(); MOD.updateGreenhouseAccessibility();
+      eq(`Greenhouse ${version} adapts the native mode button`, l('ggMode-tend').getAttribute('role'), 'button');
+      eq(`Greenhouse ${version} exposes the Soil group heading`, soil.getAttribute('aria-level'), '5');
+      ok(`Greenhouse ${version} associates the native auto-soil help`, l(autoSoil.getAttribute('aria-describedby')) === soilHelp);
+      eq(`Greenhouse ${version} keeps the auto-soil checkbox native`, autoSoil.getAttribute('role'), null);
+      eq(`Greenhouse ${version} refresh leaves settings unchanged`, JSON.stringify(settings), beforeUpdate);
+      eq(`Greenhouse ${version} refresh stays silent`, spoken.length, 0);
+    }
 
     Game.mods['grandpas greenhouse'] = { ...greenhouse, version: '9.9' };
     clearSpoken(); MOD.updateGreenhouseAccessibility(); MOD.updateGreenhouseAccessibility();

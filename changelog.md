@@ -1,5 +1,12 @@
 # Cookie Clicker Access - Changelog
 
+## Version 15.0.2
+
+2026-12-18
+
+- Steam support now includes Grandpa's Greenhouse 1.6.2. Versions 1.5 and 1.6.1 are still supported.
+- Fixed a bug that could disable keyboard and screen reader support for the Greenhouse panel when an imported layout name was cut off in the middle of an emoji.
+
 ## Version 15.0.1
 
 2026-12-15
